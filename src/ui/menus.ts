@@ -68,6 +68,9 @@ export class UI {
   private modalCleanup: ((notify: boolean) => void) | null = null;
   private disposed = false;
   private panelId = 0;
+  private loadStarted = 0;
+  private loadStage: { map: string; label: string; percent: number } | null = null;
+  private loadDiagnostic: string | null = null;
   onClick: (() => void) | null = null;
   /** 手机、平板：操作说明多一段摇杆 */
   touch = false;
@@ -218,12 +221,13 @@ export class UI {
    * 没学过操作直接进任务，头一分钟就摔，第一印象就坏了。
    * lang：右上角的语言切换（浏览器语言认错了的时候一眼能找到，三个名字用各自的文字写）
    */
-  main(opts: { warning: string | null; tutorialDone: boolean; newcomer?: boolean; lang?: Lang; cont?: { title: string; sub: string } | null }, on: { play: () => void; free: () => void; tutorial: () => void; settings: () => void; help: () => void; about: () => void; log?: () => void; lang?: (l: Lang) => void; cont?: () => void }): void {
+  main(opts: { warning: string | null; tutorialDone: boolean; newcomer?: boolean; lang?: Lang; cont?: { title: string; sub: string } | null }, on: { play: () => void; free: () => void; tutorial: () => void; settings: () => void; help: () => void; about: () => void; log?: () => void; lang?: (l: Lang) => void; cont?: () => void; retry?: () => void; retryLow?: () => void }): void {
     // 有飞到一半的存档：“继续飞行”放最上面、当主按钮
-    const cont = opts.cont && on.cont ? `<button class="btn primary cont" data-a="cont"><span>${opts.cont.title}</span><small>${opts.cont.sub}</small></button>` : '';
-    const play = `<button class="btn ${opts.newcomer || cont ? '' : 'primary'}" data-a="play">${tr`开始游戏`}</button>`;
+    const retry = on.retry ? `<button class="btn primary" data-a="retry">${tr`重试此地图`}</button>` : '';
+    const cont = opts.cont && on.cont ? `<button class="btn ${retry ? '' : 'primary'} cont" data-a="cont"><span>${opts.cont.title}</span><small>${opts.cont.sub}</small></button>` : '';
+    const play = `<button class="btn ${opts.newcomer || cont || retry ? '' : 'primary'}" data-a="play">${tr`开始游戏`}</button>`;
     const free = `<button class="btn" data-a="free">${tr`休闲飞行`}</button>`;
-    const train = `<button class="btn ${opts.newcomer && !cont ? 'primary' : ''}" data-a="tutorial">${tr`飞行训练`}${opts.tutorialDone ? '' : ` <span class="tag">${tr`推荐先玩`}</span>`}</button>`;
+    const train = `<button class="btn ${opts.newcomer && !cont && !retry ? 'primary' : ''}" data-a="tutorial">${tr`飞行训练`}${opts.tutorialDone ? '' : ` <span class="tag">${tr`推荐先玩`}</span>`}</button>`;
     const langs = on.lang
       ? `<div class="lang-pick" role="group" aria-label="Language">${LANGS.map((l) => `<button type="button" class="${l.id === opts.lang ? 'on' : ''}" data-a="lang" data-v="${l.id}" lang="${l.html}" aria-pressed="${l.id === opts.lang}">${l.name}</button>`).join('')}</div>`
       : '';
@@ -235,16 +239,17 @@ export class UI {
           <div class="logo-sub">${tr`旋翼航迹 · 第一人称拟真直升机`}</div>
         </div>
         <div class="menu-col">
+          ${retry}${on.retryLow ? `<button class="btn" data-a="retry-low">${tr`用低画质重试`}</button>` : ''}
           ${cont}${opts.newcomer ? train + play + free : play + free + train}
           ${on.log ? `<button class="btn" data-a="log">${tr`飞行记录`}</button>` : ''}
           <button class="btn" data-a="settings">${tr`设置`}</button>
           <button class="btn" data-a="help">${tr`操作说明`}</button>
           <button class="btn ghost" data-a="about">${tr`关于与授权`}</button>
         </div>
-        <div class="menu-foot">${opts.warning ? `<div class="warnbox">${opts.warning}</div>` : ''}<span>v${VERSION} · ${tr`没有时间限制，按自己的节奏飞行`}</span>${inArtifact() ? '' : ` <button class="foot-link" data-a="feedback">${tr`反馈问题和建议`}</button>`}</div>
+        <div class="menu-foot">${opts.warning ? `<div class="warnbox" role="status">${opts.warning}</div>` : ''}<span>v${VERSION} · ${tr`没有时间限制，按自己的节奏飞行`}</span>${this.loadDiagnostic ? ` <button class="foot-link" data-a="load-details">${tr`查看加载诊断`}</button>` : ''}${inArtifact() ? '' : ` <button class="foot-link" data-a="feedback">${tr`反馈问题和建议`}</button>`}</div>
       </div>`),
     );
-    this.bind(el, { cont: () => on.cont?.(), play: on.play, free: on.free, tutorial: on.tutorial, settings: on.settings, help: on.help, about: on.about, log: () => on.log?.(), lang: (b) => on.lang?.(b.dataset.v as Lang), feedback: () => openFeedback('main-menu') });
+    this.bind(el, { cont: () => on.cont?.(), play: on.play, free: on.free, tutorial: on.tutorial, settings: on.settings, help: on.help, about: on.about, log: () => on.log?.(), lang: (b) => on.lang?.(b.dataset.v as Lang), retry: () => on.retry?.(), 'retry-low': () => on.retryLow?.(), 'load-details': () => this.showLoadDiagnostic(), feedback: () => openFeedback('main-menu') });
   }
 
   /** 飞行训练的课程表 */
@@ -472,23 +477,57 @@ export class UI {
   }
 
   /** map：这张图的实拍画面铺满背景，地图名压在上面（等待的时候看的是风景，不是一个进度条） */
-  loading(label: string, p: number, map?: MapDef): void {
+  loading(label: string, p: number, map?: MapDef, onCancel?: () => void): void {
     let el = this.screen?.classList.contains('loading') ? this.screen : null;
     if (el && map && el.dataset.map !== map.id) el = null;
     if (!el) {
+      this.loadStarted = performance.now();
       // （写在 CSS 变量里的相对地址按样式表的位置解析，这里要给完整地址）
       const art = map ? ` style="--art:url('${new URL(`ui/map_${map.id}_bg.webp`, document.baseURI).href}')" data-map="${map.id}"` : '';
       el = this.show(
         h(`<div class="screen loading"${art}>
           <div class="load-name">${map ? `<h2>${map.name}</h2><span>${map.subtitle}</span>` : `<h2>${tr`正在准备地图`}</h2>`}</div>
-          <div class="load-foot"><div class="lbar" role="progressbar" aria-label="${tr`地图准备进度`}" aria-valuemin="0" aria-valuemax="100"><i></i></div><div class="llabel" role="status"></div>${map ? `<div class="ltip">${this.pickTip()}</div>` : ''}</div>
+          <div class="load-foot"><div class="lbar" role="progressbar" aria-label="${tr`地图准备进度`}" aria-valuemin="0" aria-valuemax="100"><i></i></div><div class="llabel" role="status"></div><div class="ltip">${map ? this.pickTip() : ''}</div></div>
         </div>`),
       );
     }
     const percent = Math.round(Math.max(0, Math.min(1, Number.isFinite(p) ? p : 0)) * 100);
+    this.loadStage = { map: map?.id ?? el.dataset.map ?? 'home', label, percent };
     (el.querySelector('.lbar i') as HTMLElement).style.width = `${percent}%`;
     el.querySelector('.lbar')?.setAttribute('aria-valuenow', String(percent));
-    (el.querySelector('.llabel') as HTMLElement).textContent = label;
+    const status = el.querySelector('.llabel')!;
+    if (status.textContent !== label) status.textContent = label;
+    let button = el.querySelector<HTMLButtonElement>('.load-cancel');
+    if (onCancel && !button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn load-cancel';
+      button.textContent = tr('取消加载');
+      el.querySelector('.load-foot')?.append(button);
+    }
+    if (button) {
+      if (!onCancel) button.remove();
+      else button.onclick = onCancel;
+    }
+  }
+
+  /** 只保留本页最后一次失败的阶段；玩家可以手动复制，无须联网或登录。 */
+  loadingFailure(env?: string, detail?: string): void {
+    const stage = this.loadStage;
+    if (!stage) return;
+    const elapsed = Math.max(0, Math.round((performance.now() - this.loadStarted) / 1000));
+    const safeDetail = detail?.replace(/(https?:\/\/[^\s?#]*)[?#][^\s]*/g, '$1').replace(/[\r\n]+/g, ' ').slice(0, 300);
+    this.loadDiagnostic = [env || `Rotor Trails v${VERSION}`, `${stage.map} · ${stage.percent}% · ${stage.label} · ${elapsed}s`, safeDetail].filter(Boolean).join('\n');
+  }
+
+  private showLoadDiagnostic(): void {
+    if (!this.loadDiagnostic) return;
+    const el = this.openModal(h(`<div class="modal"><div class="card narrow"><h2>${tr`加载诊断`}</h2><p>${tr`可复制下面的信息，连同你遇到的现象一起反馈。`}</p><textarea class="load-diagnostic" aria-label="${tr`加载诊断`}" readonly rows="4"></textarea><button type="button" class="btn" data-a="close">${tr`关闭`}</button></div></div>`));
+    const field = el.querySelector('textarea')!;
+    field.value = this.loadDiagnostic;
+    field.focus({ preventScroll: true });
+    field.select();
+    this.bind(el, { close: () => this.closeModal() });
   }
 
   /** 加载画面底下那句小提示换成一段说明（例如 WebGL2 编译得久：说清楚停在这里是正常的）；不在加载画面就不管 */
@@ -840,6 +879,7 @@ export class UI {
           (canFull ? `<div class="set-row"><span>${tr`全屏显示`}</span><button type="button" class="btn sm" data-a="fullscreen">${document.fullscreenElement ? tr('退出全屏') : tr('进入全屏')}</button><em class="muted">${tr`也可以按 F11。全屏时 Esc 是暂停，按住 Esc 才退出全屏`}</em></div>` : '') +
           `<div class="comfort-preset"><h3>${tr`舒适显示`}</h3><p class="muted">${tr`容易晕 3D、或者对闪光敏感：一下关掉镜头震动、头部晃动、动态模糊和闪电闪光。只改画面，飞行手感和天气对飞机的影响不变。`}</p><button type="button" class="btn sm" data-a="comfort">${tr`一键关掉`}</button><p role="status">${escapeHtml(comfortNotice)}</p></div>` +
           select('quality', tr('画质'), (Object.keys(QUALITY) as Array<keyof typeof QUALITY>).map((q) => [q, QUALITY[q].label])) +
+          select('flightFrameRate', tr('飞行帧率上限'), [['auto', tr('自动（触屏设备 30 帧）')], ['30', tr('30 帧（省电）')], ['60', tr('60 帧')], ['display', tr('跟随屏幕刷新率')]]) +
           check('autoQuality', tr('自动性能优化'), tr('持续掉帧时自动降低画质，最低档继续调整渲染分辨率。手动修改画质、光线追踪或分辨率后关闭，可在此重新开启。')) +
           check('rayTracing', tr('光线追踪'), tr('增加地形反弹光与金属反射，也会增加加载和渲染负担；低配设备建议关闭。')) +
           check('volumetric', tr('体积雾与光束'), tr('贴地薄雾、穿过树林与云缝的光束（丁达尔效应）；中画质及以上生效')) +

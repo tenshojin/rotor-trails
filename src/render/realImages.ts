@@ -2,40 +2,35 @@
 import * as THREE from 'three/webgpu';
 import type { RealTerrainDef } from '../maps/types';
 import type { RealData } from '../world/realData';
+import { RealAssetLoad } from '../world/realAssets';
+import { abortable, assertLive } from '../core/abortable';
 import type { FarGrid } from './sunMap';
 
-export async function loadRealImages(def: RealTerrainDef, anisotropy: number): Promise<THREE.Texture[]> {
-  const loader = new THREE.TextureLoader();
-  const results = await Promise.allSettled(
-    def.levels.map(async (l) => {
-      const t = await loader.loadAsync(new URL(def.base + l.image, document.baseURI).href);
-      t.flipY = false;
-      t.colorSpace = THREE.SRGBColorSpace;
-      t.anisotropy = anisotropy;
-      t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
-      t.generateMipmaps = true;
-      t.minFilter = THREE.LinearMipmapLinearFilter;
-      t.magFilter = THREE.LinearFilter;
-      t.needsUpdate = true;
-      return t;
-    }),
-  );
-  const failure = results.find((result) => result.status === 'rejected');
-  if (failure) {
-    for (const result of results) if (result.status === 'fulfilled') result.value.dispose();
-    throw failure.reason;
+const DECODE_MS = 60_000;
+
+async function texture(assets: RealAssetLoad, file: string): Promise<THREE.Texture> {
+  const blob = await assets.read(file);
+  assertLive(assets.signal);
+  const url = URL.createObjectURL(blob);
+  const decode = new AbortController();
+  const stop = (): void => decode.abort(assets.signal?.reason);
+  assets.signal?.addEventListener('abort', stop, { once: true });
+  const timeout = setTimeout(() => decode.abort(new Error(`${file}: image decode timeout`)), DECODE_MS);
+  try {
+    // TextureLoader ultimately uses HTMLImageElement, including on Safari. It
+    // only sees a local blob here; network cancellation/retry stays in the session.
+    return await abortable(new THREE.TextureLoader().loadAsync(url), decode.signal, (t) => t.dispose());
+  } finally {
+    clearTimeout(timeout);
+    assets.signal?.removeEventListener('abort', stop);
+    URL.revokeObjectURL(url);
   }
-  return results.map((result) => (result as PromiseFulfilledResult<THREE.Texture>).value);
 }
 
-/** 岩层色表：一行像素，左边低、右边高 */
-export async function loadStrata(def: RealTerrainDef): Promise<THREE.Texture | null> {
-  if (!def.strata) return null;
-  const t = await new THREE.TextureLoader().loadAsync(new URL(def.base + def.strata.image, document.baseURI).href);
+function configure(t: THREE.Texture, color: boolean): THREE.Texture {
   t.flipY = false;
-  t.colorSpace = THREE.SRGBColorSpace;
+  t.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
-  // 细的层理写在贴图里，远处靠 mipmap 平均掉
   t.generateMipmaps = true;
   t.minFilter = THREE.LinearMipmapLinearFilter;
   t.magFilter = THREE.LinearFilter;
@@ -43,18 +38,32 @@ export async function loadStrata(def: RealTerrainDef): Promise<THREE.Texture | n
   return t;
 }
 
-/** 辅助图：不是颜色，不做 sRGB 转换 */
-export async function loadAux(def: RealTerrainDef, file = def.aux): Promise<THREE.Texture | null> {
-  if (!file) return null;
-  const t = await new THREE.TextureLoader().loadAsync(new URL(def.base + file, document.baseURI).href);
-  t.flipY = false;
-  t.colorSpace = THREE.NoColorSpace;
-  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
-  t.generateMipmaps = true;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.magFilter = THREE.LinearFilter;
-  t.needsUpdate = true;
-  return t;
+export async function loadRealImages(def: RealTerrainDef, anisotropy: number, assets = new RealAssetLoad(def)): Promise<THREE.Texture[]> {
+  // Fail immediately on a missing required image, even if a sibling is still decoding.
+  // Every successful result has an owner before, during and after cancellation.
+  const owned: THREE.Texture[] = [];
+  let failed = false;
+  try {
+    return await Promise.all(def.levels.map(async (l) => {
+      const t = await texture(assets, l.image);
+      if (failed) { t.dispose(); throw new Error('Aerial imagery batch canceled'); }
+      owned.push(t);
+      t.anisotropy = anisotropy;
+      return configure(t, true);
+    }));
+  } catch (error) {
+    failed = true;
+    owned.forEach((t) => t.dispose());
+    throw error;
+  }
+}
+
+export async function loadStrata(def: RealTerrainDef, assets = new RealAssetLoad(def)): Promise<THREE.Texture | null> {
+  return def.strata ? configure(await texture(assets, def.strata.image), true) : null;
+}
+
+export async function loadAux(def: RealTerrainDef, file = def.aux, assets = new RealAssetLoad(def)): Promise<THREE.Texture | null> {
+  return file ? configure(await texture(assets, file), false) : null;
 }
 
 /** 最外一层的高程给阳光算山影：太阳低的时候光是从几十公里外的山背后过来的 */

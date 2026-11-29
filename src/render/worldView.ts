@@ -13,7 +13,7 @@ import { CABIN_FILL, CABIN_NIGHT, Cockpit, EYE } from './cockpit';
 import type { Spot } from './cockpitControls';
 import { PilotBody } from './pilot';
 import { HeliModel } from './heliModel';
-import { loadModelLib, MODEL_FILES, type ModelLib } from './modelLib';
+import { loadModelLib, modelFileFor, type ModelLib } from './modelLib';
 import { loadDetailTextures } from './detailTextures';
 import { NavView } from './navView';
 import { WreckFx } from './wreckFx';
@@ -22,13 +22,16 @@ import { CLOUD, SkyDome } from './sky';
 import { FOG, sceneFog, WIND } from './atmosphere';
 import { DOF, DOF_EYE, buildPost, disposeSharedPass, protectTransparent, CONTACT, SCOTOPIC, type Post } from './post';
 import { markNearShadow, SunShadows } from './sunShadows';
-import type { MapDef } from '../maps/types';
+import type { MapDef, RealTerrainDef } from '../maps/types';
 import { loadTerrainLayers, type TerrainLayers } from './terrainLayers';
 import { makeTerrainUniforms, TerrainView, type TerrainUniforms } from './terrainView';
 import { RealBuildings } from './realBuildings';
 import { RealScatter, scatterModels } from './realScatter';
 import { HiRing } from './hiRing';
 import { RealTerrain } from './realTerrain';
+import { abortable, assertLive } from '../core/abortable';
+import { RealAssetLoad } from '../world/realAssets';
+import { selectRealVisuals } from '../maps/realVisuals';
 import { loadAux, loadRealImages, loadStrata, realFarGrid } from './realImages';
 import { makeForestTexture, makeGroundHeightTexture, makeMinimapCanvas, makeMinimapOuter, makeSurfaceTexture, makeWaterDepthTexture } from './textures';
 import { fogMaps, VFOG } from './volumetricFog';
@@ -180,6 +183,7 @@ export class WorldView {
   private renderHeight = 0;
   private pixelRatio = 0;
   private maxRenderDimension = 8192;
+  private maxTextureDimension = 8192;
   // 地图相关
   world: WorldData | null = null;
   sky: SkyDome | null = null;
@@ -304,8 +308,8 @@ export class WorldView {
     this.snow = new RainFx(7000, SNOW);
     this.scene.add(this.snow.mesh);
     this.scene.add(this.bolt.mesh);
-    this.heli = new HeliModel();
-    this.cockpit = new Cockpit();
+    this.heli = new HeliModel({ deferAssets: true });
+    this.cockpit = new Cockpit({ deferAssets: true });
     this.heli.root.add(this.cockpit.root);
     this.scene.add(this.heli.root);
   }
@@ -316,11 +320,12 @@ export class WorldView {
     // 每次生成的着色器代码一字不差，浏览器才认得出上次编好的（见 stableShaders.ts）。要在 init 之后：没有 WebGPU 时后端在 init 里换成 WebGL2
     stableUniformOrder(this.renderer);
     const backend = this.renderer.backend as unknown as { device?: { limits: { maxTextureDimension2D: number } }; gl?: WebGL2RenderingContext };
-    if (backend.device) this.maxRenderDimension = backend.device.limits.maxTextureDimension2D;
+    if (backend.device) this.maxTextureDimension = this.maxRenderDimension = backend.device.limits.maxTextureDimension2D;
     else if (backend.gl) {
       const gl = backend.gl;
       const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
-      this.maxRenderDimension = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), viewport[0], viewport[1]);
+      this.maxTextureDimension = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      this.maxRenderDimension = Math.min(this.maxTextureDimension, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), viewport[0], viewport[1]);
     }
     // WebGL2 上人眼适应改在显卡上算：那里读回一次要让主线程等显卡把这一帧画完（见 eyeAdapt.ts）
     this.eye.useGpu((this.renderer.backend as unknown as { isWebGLBackend?: boolean }).isWebGLBackend === true);
@@ -465,7 +470,7 @@ export class WorldView {
       this.updateLandingLight();
       if (changed) {
         const real = this.world.real;
-        setSunMap(real?.sunInner ?? this.world.terrain, this.sky.sunDir, this.farGrid, real?.sunOuter);
+        setSunMap(real?.sunInner ?? this.world.terrain, this.sky.sunDir, this.farGrid, real?.sunOuter, this.maxTextureDimension);
         this.sky.clouds.reset();
         this.giDirty = true;
       }
@@ -534,7 +539,7 @@ export class WorldView {
     const texSize = QUALITY[this.settings.quality].terrainTex;
     if (this.early?.id === map.id && this.early.texSize === texSize) return;
     this.discardPrefetch();
-    const file = MODEL_FILES[map.id];
+    const file = modelFileFor(map.id, this.settings.quality === 'low');
     void loadRockRelief();
     if (map.rockForm?.massive) void loadBlockRelief();
     void loadDetailTextures();
@@ -553,8 +558,13 @@ export class WorldView {
     void early.lib.then((lib) => lib?.dispose());
   }
 
+  realVisuals(def: RealTerrainDef): RealTerrainDef {
+    return selectRealVisuals(def, this.settings.quality === 'low' || this.maxTextureDimension < 8192);
+  }
+
   /** 构建地图视觉资源。 */
-  async load(world: WorldData, progress?: (p: number, label: string) => void): Promise<void> {
+  async load(world: WorldData, progress?: (p: number, label: string) => void, realAssets?: RealAssetLoad, signal = realAssets?.signal): Promise<void> {
+    assertLive(signal);
     const texSize = QUALITY[this.settings.quality].terrainTex;
     const early = this.early?.id === world.map.id && this.early.texSize === texSize ? this.early : null;
     if (early) this.early = null;
@@ -568,9 +578,13 @@ export class WorldView {
       this.world = world;
       const map = world.map;
       // 每一步都要占主线程几十到几百毫秒：步与步之间让出一下，加载界面才刷新得了（不然整段连成一块，页面像卡死了）
-      const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+      const tick = async () => { await new Promise<void>((r) => setTimeout(r, 0)); assertLive(signal); };
       progress?.(0.82, tr('构建地形网格'));
       await tick();
+      // A static menu never loads a 3D world. Start aircraft art only for the
+      // first actual scene, alongside the terrain rather than after it.
+      void this.heli.startLoading();
+      void this.cockpit.startLoading();
       // 真实地形的网格有 1600 万格：雾、倒影、光照这些低频的东西用 10 米一格的副本
       const real = world.real;
       const lowT = real ? real.low : world.terrain;
@@ -585,8 +599,8 @@ export class WorldView {
       const macroTex = makeTerrainMacroTexture(lowT, real ? undefined : world.macro);
       this.mapTextures.push(macroTex);
       await tick();
-      await loadRockRelief();
-      if (map.rockForm?.massive) await loadBlockRelief();
+      await abortable(loadRockRelief(), signal);
+      if (map.rockForm?.massive) await abortable(loadBlockRelief(), signal);
       // 水面倒影飞出画面后接着走的地形图
       const field = makeReflectField(map, lowT, world.trees, lowSurface, macroTex.image.data as Uint8Array, forestTex.image.data as Uint8Array);
       this.mapTextures.push(field.height, field.color, field.far);
@@ -598,24 +612,27 @@ export class WorldView {
       VFOG.mapSize.value = map.size;
       progress?.(0.84, tr('加载地形材质'));
       await tick();
-      const layers = early ? await early.layers : texSize > 0 ? await loadTerrainLayers(map.id, map.biome, texSize) : null;
+      const layers = early ? await abortable(early.layers, signal) : texSize > 0 ? await abortable(loadTerrainLayers(map.id, map.biome, texSize), signal, (l) => { l?.color.dispose(); l?.normal.dispose(); }) : null;
       if (layers) this.mapTextures.push(layers.color, layers.normal);
       layersTaken = true;
       this.terrainTexSize = layers ? texSize : 0;
       if (real) {
         progress?.(0.86, tr('加载航拍影像'));
-        const images = await loadRealImages(real.def, (this.renderer as unknown as { backend?: { isWebGPUBackend?: boolean } }).backend?.isWebGPUBackend ? 16 : 8);
+        const visuals = this.realVisuals(real.def);
+        const assets = realAssets ?? new RealAssetLoad(visuals, signal);
+        assets.setEstimate(visuals.bytes);
+        const images = await loadRealImages(visuals, (this.renderer as unknown as { backend?: { isWebGPUBackend?: boolean } }).backend?.isWebGPUBackend ? 16 : 8, assets);
         this.mapTextures.push(...images);
-        const strata = await loadStrata(real.def);
+        const strata = await loadStrata(visuals, assets);
         if (strata) this.mapTextures.push(strata);
-        const aux = await loadAux(real.def);
+        const aux = await loadAux(visuals, visuals.aux, assets);
         if (aux) this.mapTextures.push(aux);
-        const auxMid = await loadAux(real.def, real.def.auxMid);
+        const auxMid = await loadAux(visuals, visuals.auxMid, assets);
         if (auxMid) this.mapTextures.push(auxMid);
-        const scatter = await loadAux(real.def, real.def.scatter);
+        const scatter = await loadAux(visuals, visuals.scatter, assets);
         if (scatter) this.mapTextures.push(scatter);
-        this.hiRing = await HiRing.create(this.renderer, real.def, QUALITY[this.settings.quality].hiRing);
-        this.terrain = new RealTerrain(real, images, strata, [aux, auxMid], layers, this.hiRing);
+        this.hiRing = await abortable(HiRing.create(this.renderer, real.def, QUALITY[this.settings.quality].hiRing, signal), signal, (ring) => ring?.dispose());
+        this.terrain = new RealTerrain(real, images, strata, [aux, auxMid], layers, this.hiRing, this.maxTextureDimension, this.settings.quality === 'low' ? 2048 : this.maxTextureDimension);
         scatterTex = scatter;
         scatterAux = auxMid;
         realImages = images;
@@ -639,7 +656,7 @@ export class WorldView {
       this.updateLandingLight();
       this.sun.csm.lightMargin = 400 + 1800 * (1 - this.sky.dayK);
       await tick();
-      setSunMap(real ? real.sunInner : world.terrain, this.sky.sunDir, this.farGrid, real?.sunOuter);
+      setSunMap(real ? real.sunInner : world.terrain, this.sky.sunDir, this.farGrid, real?.sunOuter, this.maxTextureDimension);
       this.sky.setLand(field.color, map.size);
       this.eye.snap();
       this.scene.add(this.sky.mesh);
@@ -662,8 +679,17 @@ export class WorldView {
       }
       progress?.(0.88, tr('构建建筑与植被'));
       await tick();
-      const modelFile = MODEL_FILES[map.id];
-      const [lib, detail, treeLib] = await Promise.all([early ? early.lib : modelFile ? loadModelLib(modelFile) : Promise.resolve(null), loadDetailTextures(), loadTreeLib()]);
+      const modelFile = modelFileFor(map.id, this.settings.quality === 'low');
+      const model = early ? early.lib : modelFile ? loadModelLib(modelFile) : Promise.resolve(null);
+      // The optional libraries are shared, but the per-map model is owned by this load.
+      // If either sibling fails/cancels, dispose its eventual model exactly once.
+      let lib: ModelLib | null, detail: Awaited<ReturnType<typeof loadDetailTextures>>, treeLib: Awaited<ReturnType<typeof loadTreeLib>>;
+      try {
+        [lib, detail, treeLib] = await abortable(Promise.all([model, loadDetailTextures(), loadTreeLib()]), signal);
+      } catch (error) {
+        if (!early) void model.then((m) => m?.dispose(), () => {});
+        throw error;
+      }
       this.modelLib = lib;
       libTaken = true;
       this.props = new PropsView(world, this.modelLib, detail);
@@ -738,11 +764,12 @@ export class WorldView {
       this.cockpit.minimapOuter = this.farGrid ? { canvas: makeMinimapOuter(map, this.farGrid, inner.minH, inner.maxH), size: this.farGrid.size } : null;
       if (!this.cockpit.loaded || !this.heli.extLoaded) {
         progress?.(0.92, tr('加载直升机模型'));
-        await Promise.all([this.cockpit.ready, this.heli.ready]);
+        await abortable(Promise.all([this.cockpit.ready, this.heli.ready]), signal);
       }
-      await this.padDetails.ready;
+      await abortable(this.padDetails.ready, signal);
       this.applySettings(this.settings, true);
-      await this.terrainRefresh;
+      if (this.terrainRefresh) await abortable(this.terrainRefresh, signal);
+      assertLive(signal);
       protectTransparent(this.scene);
       markNearShadow(this.scene);
       progress?.(0.96, tr('编译着色器'));
@@ -755,8 +782,8 @@ export class WorldView {
       if (early && !layersTaken) void early.layers.then((layers) => {
         layers?.color.dispose();
         layers?.normal.dispose();
-      });
-      if (early && !libTaken) void early.lib.then((lib) => lib?.dispose());
+      }, () => {});
+      if (early && !libTaken) void early.lib.then((lib) => lib?.dispose(), () => {});
     }
   }
 

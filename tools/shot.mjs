@@ -82,7 +82,11 @@ if (!target) {
   process.exit(1);
 }
 const ws = new WebSocket(target.webSocketDebuggerUrl);
-await new Promise((r) => (ws.onopen = r));
+await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Chrome DevTools connection timed out')), 10000);
+  ws.onopen = () => { clearTimeout(timer); resolve(); };
+  ws.onerror = () => { clearTimeout(timer); reject(new Error('Chrome DevTools connection failed')); };
+});
 let seq = 0;
 const pending = new Map();
 const logs = [];
@@ -100,9 +104,15 @@ ws.onmessage = (ev) => {
   }
 };
 const send = (method, params = {}) =>
-  new Promise((r) => {
+  new Promise((resolve, reject) => {
     const id = ++seq;
-    pending.set(id, r);
+    // Recovery scenarios need a finite failure if a renderer stops servicing
+    // DevTools. Existing profiling plans can still await long evaluations.
+    const timer = cfg.commandTimeout ? setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Chrome did not respond to ${method} in ${cfg.commandTimeout} ms`));
+    }, cfg.commandTimeout) : undefined;
+    pending.set(id, message => { clearTimeout(timer); resolve(message); });
     ws.send(JSON.stringify({ id, method, params }));
   });
 
@@ -275,9 +285,11 @@ for (const s of cfg.steps) {
   if (s.key) {
     // 真实的按键（keyDown → 等待 → keyUp）
     const [code, ms] = s.key;
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', code, key: code === 'Space' ? ' ' : code.replace(/^Key/, '').toLowerCase(), windowsVirtualKeyCode: code === 'Space' ? 32 : code === 'Escape' ? 27 : code.startsWith('Key') ? code.charCodeAt(3) : 0 });
+    const key = code === 'Space' ? ' ' : code.startsWith('Key') ? code.slice(3).toLowerCase() : code;
+    const windowsVirtualKeyCode = code === 'Space' ? 32 : code === 'Escape' ? 27 : code.startsWith('Key') ? code.charCodeAt(3) : 0;
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', code, key, windowsVirtualKeyCode });
     await sleep(ms ?? 100);
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key: code === 'Space' ? ' ' : code.replace(/^Key/, '').toLowerCase(), windowsVirtualKeyCode: code === 'Space' ? 32 : code === 'Escape' ? 27 : code.startsWith('Key') ? code.charCodeAt(3) : 0 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode });
     console.log('key', code, ms ?? 100);
   }
   if (s.eval) {
@@ -292,8 +304,22 @@ for (const s of cfg.steps) {
   }
 }
 const errors = logs.filter((l) => l.includes('[error]') || l.includes('[exception]') || l.includes('log:error'));
+if (Array.isArray(cfg.allowConsoleErrors)) {
+  const allowed = cfg.allowConsoleErrors.map(pattern => new RegExp(pattern, 'i'));
+  const unexpected = errors.filter(line => !allowed.some(pattern => pattern.test(line)));
+  if (unexpected.length) {
+    failed = true;
+    console.error('Unexpected browser errors:', unexpected.map(line => line.slice(0, 200)));
+  }
+}
 console.log(`console: ${logs.length} lines, ${errors.length} errors`);
 for (const l of (process.env.ALL_LOGS ? logs : errors).slice(0, 40)) console.log('  ' + l.slice(0, 300));
+// A normal browser shutdown also stops its GPU, utility and crash-reporting
+// processes. Killing the parent first can leave them holding the temp profile.
+await Promise.race([send('Browser.close').catch(() => {}), sleep(1000)]);
+if (proc.exitCode === null && proc.signalCode === null) {
+  await Promise.race([new Promise(resolve => proc.once('exit', resolve)), sleep(2500)]);
+}
 ws.close();
 closeChrome();
 process.exit(failed ? 2 : 0);

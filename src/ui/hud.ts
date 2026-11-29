@@ -11,8 +11,14 @@ import { SPEED_K, SPEED_U, keyName, withSpeeds, type Settings } from '../game/se
 import type { TutorialHud } from '../game/tutorial';
 import type { WorldView } from '../render/worldView';
 import { tr } from '../i18n';
+import { PIXEL_BUDGET } from '../render/renderBudget';
 
 const headingLabel = (degrees: number) => String(Math.round(wrap360(degrees)) % 360).padStart(3, '0');
+// The projected markers cover the entire viewport. Budget that bitmap separately;
+// text panels, the heading/attitude strip and the landing gauge keep their own DPI.
+export function markerRatio(w: number, h: number, dpr: number, quality: Settings['quality']): number {
+  return Math.min(dpr, Math.sqrt(Math.max(PIXEL_BUDGET.medium, PIXEL_BUDGET[quality]) / Math.max(1, w * h)), 8192 / Math.max(1, w, h));
+}
 /** 带正负号的读数。四舍五入之后是 0 的不带符号：不显示 “-0°”、“+0.0” 这种读数 */
 export function signed(value: number, digits = 0): string {
   const text = value.toFixed(digits);
@@ -100,6 +106,8 @@ export class Hud {
   private velocityMarker = new THREE.Vector3();
   private targetMarker = new THREE.Vector3();
   private disposed = false;
+  private overlayQuality: Settings['quality'] = 'medium';
+  private markersPainted = false;
   private toastTimers = new Map<HTMLElement, [ReturnType<typeof setTimeout>, ReturnType<typeof setTimeout>]>();
   private placeCard: HTMLElement | null = null;
   /** 屏幕上被面板、航点读数占住的地方（半秒量一次）：标记的字落在上面就换到另一边，免得字压着字 */
@@ -259,12 +267,15 @@ export class Hud {
     this.root.remove();
   }
 
-  resize(): void {
+  resize(quality = this.overlayQuality): void {
     if (this.disposed) return;
+    this.overlayQuality = quality;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.overlay.width = Math.floor(window.innerWidth * dpr);
-    this.overlay.height = Math.floor(window.innerHeight * dpr);
-    this.og.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const scale = markerRatio(window.innerWidth, window.innerHeight, dpr, quality);
+    this.overlay.width = Math.max(1, Math.floor(window.innerWidth * scale));
+    this.overlay.height = Math.max(1, Math.floor(window.innerHeight * scale));
+    this.markersPainted = false;
+    this.og.setTransform(scale, 0, 0, scale, 0, 0);
     this.headingCv.width = Math.round(560 * dpr);
     this.headingCv.height = Math.round(46 * dpr);
     this.headingCv.getContext('2d')!.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -274,10 +285,16 @@ export class Hud {
 
   update(s: GameSession, view: WorldView, set: Settings, t: number): void {
     if (this.disposed || this.root.classList.contains('hidden')) return;
-    if (this.mode !== 2) {
-      if (!this.tut || this.tut.parts.includes('marker')) this.drawOverlay(s, view);
-      else this.og.clearRect(0, 0, window.innerWidth, window.innerHeight);
-      this.drawHeading(s);
+    if (this.overlayQuality !== set.quality) this.resize(set.quality);
+    if (this.mode !== 2 && !this.root.classList.contains('hud-cine')) {
+      if (s.state === 'running' && !this.free && (!this.tut || this.tut.parts.includes('marker'))) {
+        this.drawOverlay(s, view);
+        this.markersPainted = true;
+      } else if (this.markersPainted) {
+        this.og.clearRect(0, 0, window.innerWidth, window.innerHeight);
+        this.markersPainted = false;
+      }
+      if (!this.tut || this.tut.parts.includes('heading')) this.drawHeading(s);
     }
     if (t >= this.lastText && t - this.lastText < 0.08) return;
     if (t < this.lastText) this.busyT = t;
@@ -533,7 +550,6 @@ export class Hud {
     const W = window.innerWidth;
     const H = window.innerHeight;
     g.clearRect(0, 0, W, H);
-    if (s.state !== 'running' || this.free) return;
     this.measureBlockers();
     const nav = s.nav.info;
     const p = this.proj;
@@ -686,6 +702,30 @@ export class Hud {
     const W = 560;
     const H = 46;
     g.clearRect(0, 0, W, H);
+    // Native-resolution artificial horizon. Keep the middle of the tape clear
+    // for headings and navigation; this remains legible even if the 3D view is scaled.
+    const { pitch, roll } = s.flight.telemetry;
+    g.save();
+    g.shadowBlur = 0;
+    g.translate(57, H / 2);
+    g.beginPath();
+    g.arc(0, 0, 20, 0, 2 * Math.PI);
+    g.clip();
+    g.fillStyle = '#265481';
+    g.fillRect(-21, -21, 42, 42);
+    g.save();
+    g.rotate(-roll);
+    const horizon = clamp(pitch * RAD, -32, 32) * 0.7;
+    g.fillStyle = '#6a4730';
+    g.fillRect(-32, horizon, 64, 64);
+    g.fillStyle = '#fff';
+    g.fillRect(-32, horizon - 1, 64, 2);
+    g.restore();
+    g.fillStyle = '#ffd34a';
+    g.fillRect(-13, -1, 9, 2);
+    g.fillRect(4, -1, 9, 2);
+    g.fillRect(-1.5, -1.5, 3, 3);
+    g.restore();
     // 不铺底色：刻度直接画在风景上，靠阴影保持看得清
     g.shadowColor = 'rgba(0,0,0,0.75)';
     g.shadowBlur = 3;

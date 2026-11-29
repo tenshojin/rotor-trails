@@ -10,7 +10,7 @@ import { disposeTextures } from './disposeTextures';
 import type { ModelInstance } from '../world/propBuilder';
 
 /** 已有建筑模型库的地图（其余地图仍用程序几何体） */
-export const MODEL_FILES: Record<string, string> = {
+const MODEL_FILES: Record<string, string> = {
   training: 'props_training.glb',
   japan: 'props_japan.glb',
   fjord: 'props_fjord.glb',
@@ -18,6 +18,12 @@ export const MODEL_FILES: Record<string, string> = {
   amazon: 'props_amazon.glb',
   canyon: 'props_canyon.glb',
 };
+
+export function modelFileFor(map: string, compact: boolean): string | undefined {
+  const file = MODEL_FILES[map];
+  const artifact = (globalThis as { __artifact?: boolean }).__artifact;
+  return file && compact && !artifact ? 'compact/' + file : file;
+}
 
 export interface ModelLib {
   templates: Map<string, THREE.Object3D>;

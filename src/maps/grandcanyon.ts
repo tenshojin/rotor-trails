@@ -6,6 +6,7 @@
 import { makeWeather } from '../sim/weather';
 import { GRAND_CANYON_BRIDGES, GRAND_CANYON_BUILDINGS } from './grandcanyonBuildings';
 import type { MapDef } from './types';
+import compactImages from './grandcanyonCompact.json';
 import { tr, trKey } from '../i18n';
 
 /** 南缘崖边的一块平地，光明天使步道口以东：停在这里往北就是峡谷 */
@@ -31,6 +32,7 @@ export const GRAND_CANYON: MapDef = {
   real: {
     base: 'real/grandcanyon/',
     bytes: 89e6,
+    compactImages,
     credit: tr('高程：USGS 3DEP；影像：USDA NAIP 2023（经 USGS The National Map）。美国政府公有领域数据。'),
     levels: [
       { size: 10240, res: 4097, heights: 'core.dem', image: 'core.webp', base: 724, step: 0.05 },

@@ -1,0 +1,11 @@
+{
+  "bytes": 40932327,
+  "images": {
+    "core.webp": "compact/core.webp",
+    "mid.webp": "compact/mid.webp",
+    "far.webp": "compact/far.webp",
+    "sky_river.webp": "compact/sky_river.webp",
+    "sky_river_mid.webp": "compact/sky_river_mid.webp",
+    "scatter.webp": "compact/scatter.webp"
+  }
+}

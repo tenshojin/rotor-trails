@@ -20,9 +20,9 @@ export interface HiIndex {
 export interface TileIo<T> {
   /** 下载并解码，取消或失败时 reject */
   load(col: number, row: number, signal: AbortSignal): Promise<T>;
-  /** 写到环里第 sx 列、第 sy 行的格子 */
+  /** 写到环里第 sx 列、第 sy 行的格子；由调度器释放 item。 */
   upload(item: T, sx: number, sy: number): void;
-  /** 用不上了，释放 */
+  /** 写入、失败或取消后释放 */
   drop(item: T): void;
 }
 
@@ -45,6 +45,7 @@ interface Slot<T> {
   abort: AbortController | null;
   /** 失败之后再等多久 */
   wait: number;
+  failures: number;
 }
 
 /** 同时下载几块 */
@@ -53,6 +54,17 @@ const LOAD_TIMEOUT_MS = 15000;
 /** 块写好之后淡入的时间（秒） */
 const FADE = 0.4;
 const RETRY = 6;
+
+export function parseHiIndex(value: unknown, slots: number, textureLimit: number): HiIndex | null {
+  if (!value || typeof value !== 'object') return null;
+  const { tile, px, n, sun, have } = value as HiIndex;
+  if (!Number.isFinite(tile) || tile <= 0 || !Number.isInteger(n) || n < 1 || n > 1024
+    || ![64, 128, 256, 512, 1024].includes(px) || px * slots > textureLimit
+    || !Array.isArray(sun) || sun.length !== 2 || !sun.every(Number.isFinite)) return null;
+  if (have !== undefined && (!Array.isArray(have) || have.length !== n
+    || !have.every((row) => typeof row === 'string' && row.length === Math.ceil(n / 4) && /^[a-f0-9]+$/.test(row)))) return null;
+  return { tile, px, n, sun, have };
+}
 
 /** 窗口的第一块：窗口是 S 块宽，中心尽量靠近 c */
 export function ringOrigin(c: number, half: number, tile: number, slots: number): number {
@@ -98,7 +110,7 @@ export class RingTiles<T> {
   ) {
     this.half = (index.tile * index.n) / 2;
     this.weights = new Float32Array(S * S);
-    for (let i = 0; i < S * S; i++) this.slots.push({ id: -1, state: State.Empty, item: null, abort: null, wait: 0 });
+    for (let i = 0; i < S * S; i++) this.slots.push({ id: -1, state: State.Empty, item: null, abort: null, wait: 0, failures: 0 });
   }
 
   /** 关掉：什么都不下载，贴图里有的也不用（画质降到低的时候） */
@@ -157,6 +169,7 @@ export class RingTiles<T> {
     s.id = id;
     s.state = id >= 0 ? State.Want : State.Empty;
     s.wait = 0;
+    s.failures = 0;
     this.weights[slot] = 0;
   }
 
@@ -205,8 +218,7 @@ export class RingTiles<T> {
     const fail = (): void => {
       if (!finish() || s.abort !== abort) return;
       s.abort = null;
-      s.state = State.Failed;
-      s.wait = RETRY;
+      this.retry(s);
     };
     // A stalled fetch/decode must not monopolize all six slots forever. Late results
     // still need closing even if a browser/decoder ignores cancellation.
@@ -233,6 +245,11 @@ export class RingTiles<T> {
     );
   }
 
+  private retry(slot: Slot<T>): void {
+    slot.state = State.Failed;
+    slot.wait = RETRY * 2 ** Math.min(slot.failures++, 4);
+  }
+
   private flush(cx: number, cz: number, budget: number): void {
     while (budget > 0) {
       let best = -1;
@@ -248,9 +265,17 @@ export class RingTiles<T> {
       }
       if (best < 0) return;
       const s = this.slots[best];
-      this.io.upload(s.item as T, best % this.S, Math.floor(best / this.S));
+      const item = s.item as T;
       s.item = null;
-      s.state = State.Done;
+      try {
+        this.io.upload(item, best % this.S, Math.floor(best / this.S));
+        s.state = State.Done;
+      } catch {
+        // 可选航拍层失败时继续显示底图，不能打断飞行循环。
+        this.retry(s);
+      } finally {
+        this.io.drop(item);
+      }
       budget--;
     }
   }

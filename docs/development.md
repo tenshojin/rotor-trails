@@ -43,6 +43,7 @@ npm run dev
 | `npm run regress` | 跨平台完整航线与天气验收（46 种情形，失败返回非零状态） |
 | `npm run regress:recovery` | 六张地图 × 两种检查点恢复：坠毁后恢复并完成主线（12 种情形） |
 | `npm run shots -- tools/steps/docs_shots.json docs/screenshots` | 用无头 Chrome 自动截图（需先 `npm run preview`） |
+| `node tools/loading-smoke.mjs all` | 先完成 `npm run build`，再用本机 Chrome/Edge 验证生产构建的飞行和加载恢复。测试服务只监听回环地址。 |
 
 自动驾驶回归只通过飞行员输入驾驶，验证正式地图的航线和天气组合，以及坠毁后的任务恢复。以下入口支持 Windows、macOS 和 Linux，运行时间取决于机器性能：
 
@@ -52,6 +53,18 @@ npm run regress:recovery
 ```
 
 旧版 `tools/regress.sh` 仍可在 Git Bash 等环境中使用。
+
+全航线回归默认把飞行记录写到 `tmp/acceptance`。在需要保留旧报告或默认位置不可写时，用环境变量 `ROTOR_ACCEPTANCE_DIR` 指向另一个工作目录（例如 `tmp/acceptance-reliability`）。
+
+### 给弱网玩家准备独立试玩入口
+
+`npm run build` 的输出是完整静态站，可从任意目录提供 `dist/`。GitHub 可以继续管代码；备用入口要实际托管同一批文件，而不是给 GitHub Pages 换一个域名或只转发首页。镜像应包含 `assets/`、`models/`、`textures/`、`real/`、`draco/`、`ui/` 等全部相对路径，入口目录要以 `/` 结尾。缺文件应返回 404，不要把 JS、地形或贴图请求改写成 `index.html`。
+
+大峡谷可选的 30 厘米航拍切片默认指向单独的数据站。要让备用构建不请求这个站，在构建环境设 `VITE_ROTOR_TILE_BASE=off`；地图照常用基础航拍，并非禁用大峡谷。也可以把切片的 `index.json` 和行目录原样托管，在构建时将 `VITE_ROTOR_TILE_BASE` 指向该目录（例如 `./tiles/grandcanyon/hi/`）。跨域托管要给索引和切片启用 CORS。网络 A/B 对照要固定是否启用高清切片和画质，从两边得到相同资源。
+
+发布时先放齐所有资源，再切换 HTML，保留上一版的带哈希文件供还开着的页面使用。让 HTML 和路径固定的地图资源重新验证缓存；带哈希的构建资源可以长期缓存。启用 JS/CSS 压缩，核对浏览器拿到的是正确 MIME 类型和文件内容。
+
+用同版本、同设备、同浏览器和画质，在无缓存时分别测两个入口：记录首页是否显示、训练场是否能起飞、大峡谷下载是否完整、最终卡在哪一行，以及第二次进入同一图的耗时。单测首页 `200` 不能代表地图拿全。换域名时浏览器存档不会自动共享；原入口仍可用时，先在设置中导出备份，再在新入口导入。
 
 显卡被别的程序占满的时候不要跑截图（这台机器蓝屏过）。流程和画面可以先在 CPU 上看：网址加 `backend=webgl`，截图工具用软件渲染，几十秒进图，一秒一两帧，画质固定是低。只看界面（不进 3D）也用它。
 

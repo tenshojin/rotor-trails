@@ -4,7 +4,8 @@
 
 import * as THREE from 'three';
 import type { BiomeDef, MapId } from '../maps/types';
-import { loadBitmapBatch } from './bitmapBatch';
+import { loadOptionalBitmaps } from './optionalBitmaps';
+import { optionalResponse, withAssetDeadline } from './optionalAsset';
 
 export const SLOTS = 8;
 
@@ -39,10 +40,6 @@ export interface TerrainLayers {
 type Manifest = Record<string, { mean: number[]; tile: number }>;
 let manifestP: Promise<Manifest> | null = null;
 
-function url(p: string): string {
-  return new URL(p, document.baseURI).href;
-}
-
 const SRGB_TO_LINEAR = Float32Array.from({ length: 256 }, (_, i) => {
   const c = i / 255;
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
@@ -75,11 +72,10 @@ export async function loadTerrainLayers(mapId: MapId, biome: BiomeDef, size: num
   let color: THREE.DataArrayTexture | null = null;
   let normal: THREE.DataArrayTexture | null = null;
   try {
-    manifestP ??= fetch(url('textures/terrain/manifest.json'))
-      .then((r) => {
-        if (!r.ok) throw new Error('manifest HTTP ' + r.status);
-        return r.json() as Promise<Manifest>;
-      })
+    const manifestPath = 'textures/terrain/manifest.json';
+    manifestP ??= withAssetDeadline(manifestPath, async (signal) => {
+      return (await optionalResponse(manifestPath, signal)).json() as Promise<Manifest>;
+    })
       .catch((error) => {
         // A temporary failure must not force every later map to use fallback art.
         manifestP = null;
@@ -89,7 +85,7 @@ export async function loadTerrainLayers(mapId: MapId, biome: BiomeDef, size: num
     const ids = BY_MAP[mapId] ?? DEFAULT;
     const unique = [...new Set(ids)];
     const imgs = new Map<string, [ImageBitmap, ImageBitmap]>();
-    images = await loadBitmapBatch(unique.flatMap((id) => [`textures/terrain/${id}_c.webp`, `textures/terrain/${id}_n.webp`]));
+    images = await loadOptionalBitmaps(unique.flatMap((id) => [`textures/terrain/${id}_c.webp`, `textures/terrain/${id}_n.webp`]));
     unique.forEach((id, i) => imgs.set(id, [images[i * 2], images[i * 2 + 1]]));
     const cv = document.createElement('canvas');
     cv.width = cv.height = size;

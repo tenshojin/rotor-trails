@@ -1,5 +1,7 @@
 // 世界生成：地形 → 停机坪 → 道具（渲染几何 + 碰撞体）→ 植被。仿真与渲染共用同一份结果。
 
+import { abortable, assertLive } from '../core/abortable';
+import type { RealAssetLoad } from './realAssets';
 import { Rng } from '../core/noise';
 import { makeFlowMap, type FlowMap } from './flow';
 import type { MapDef, PadDef, V3 } from '../maps/types';
@@ -20,6 +22,7 @@ export interface WorldData {
   real?: RealData;
   map: MapDef;
   terrain: Heightfield;
+  /** Procedural material mask (aerial maps with surveyed trees use real.lowSurface instead). */
   surface: Uint8Array;
   /** 汇流图（水系） */
   flow: FlowMap;
@@ -35,11 +38,13 @@ export interface WorldData {
 }
 
 export interface GenOptions {
+  realAssets?: RealAssetLoad;
+  signal?: AbortSignal;
   /**
    * 把地形成形（最占时间的一段：地形函数、河流下切、雨水侵蚀，连同水系图和地形宏观图）交给后台线程，
    * 见 world/genWorker.ts 的 shapeOffThread。失败了就在主线程上照常做，结果一样
    */
-  offThread?: (map: MapDef, stage: (s: ShapeStage) => void) => Promise<ShapedTerrain>;
+  offThread?: (map: MapDef, stage: (s: ShapeStage) => void, signal?: AbortSignal) => Promise<ShapedTerrain>;
 }
 
 export type ProgressFn = (p: number, label: string) => void;
@@ -47,25 +52,30 @@ export type ProgressFn = (p: number, label: string) => void;
 const tick = () => new Promise<void>((r) => setTimeout(r, 0));
 
 export async function generateWorld(map: MapDef, withMesh: boolean, progress?: ProgressFn, opts: GenOptions = {}): Promise<WorldData> {
+  const signal = opts.signal;
+  assertLive(signal);
   const recipe = map;
   // 自动航点高度与补给绑定属于这次生成的结果，不应写回共享的地图配方。
   map = cloneMapForGen(map);
   progress?.(0.05, map.real ? tr('下载真实地形') : tr('生成地形'));
   await tick();
   const stage = (s: ShapeStage): void => {
+    assertLive(signal);
     if (s === 'dissect') progress?.(0.15, tr('河流下切'));
     else progress?.(0.25, tr('雨水侵蚀'));
   };
   let shaped: ShapedTerrain | null = null;
   if (!map.real && opts.offThread) {
     try {
-      shaped = await opts.offThread(recipe, stage);
+      shaped = await abortable(opts.offThread(recipe, (s) => { if (!signal?.aborted) stage(s); }, signal), signal);
     } catch (error) {
+      assertLive(signal);
       console.warn('后台线程没能生成地形，改在主线程上生成：', error);
     }
   }
   let hb: HeightBuilder;
   let real: RealData | undefined;
+  assertLive(signal);
   if (shaped) {
     hb = new HeightBuilder(map.size, map.res, shaped.data, shaped.surface);
     hb.rimWobble = shaped.rimWobble;
@@ -74,10 +84,12 @@ export async function generateWorld(map: MapDef, withMesh: boolean, progress?: P
       if (r) r.pts = pts;
     });
   } else {
-    hb = new HeightBuilder(map.size, map.res);
-    real = map.real ? await loadRealData(map.real) : undefined;
+    real = map.real ? await loadRealData(map.real, opts.realAssets) : undefined;
+    assertLive(signal);
+    // The grids belong to this map alone. Reuse the core for pad flattening and
+    // collisions rather than retaining two 4097² Float32Arrays (64 MiB each).
+    hb = new HeightBuilder(map.size, map.res, real?.levels[0].data, real && map.real?.trees ? false : undefined);
     if (real) {
-      hb.data.set(real.levels[0].data);
       // 地图外面的远景和阳光的山影都从测绘数据里取
       map.farTerrain = (x, z) => real!.heightAt(x, z);
     }
@@ -86,10 +98,12 @@ export async function generateWorld(map: MapDef, withMesh: boolean, progress?: P
       await tick();
     });
   }
+  assertLive(signal);
   const terrain = hb.build();
   if (real && map.flightSize) terrain.outer = real.outer;
   progress?.(0.45, tr('布置建筑与停机坪'));
   await tick();
+  assertLive(signal);
   const waterLevel = map.waterLevel;
   const ctx: PropCtx = {
     terrain,
@@ -117,6 +131,7 @@ export async function generateWorld(map: MapDef, withMesh: boolean, progress?: P
   }
   progress?.(0.65, tr('种植植被'));
   await tick();
+  assertLive(signal);
   const flow = shaped?.flow ?? makeFlowMap(real ? real.low : terrain, map.waterLevel);
   const keepOut = map.pads.map((p): [number, number, number] => [p.pos[0], p.pos[2], p.size * 0.75 + 14]);
   // 照着航拍描的房子：撞得上，房子里面不长树
@@ -130,12 +145,11 @@ export async function generateWorld(map: MapDef, withMesh: boolean, progress?: P
     const len = Math.hypot(b[2] - b[0], b[3] - b[1]);
     B.colliders.push({ kind: 'box', c: [(b[0] + b[2]) / 2, bridgeDeckY(terrain, b) + 2, (b[1] + b[3]) / 2], h: [len / 2, 3, 1.4], rotY: -Math.atan2(b[3] - b[1], b[2] - b[0]), tag: { kind: 'structure', id: 'bridge' } });
   }
-  const realTrees = map.real && (await loadRealTrees(map.real, terrain, keepOut));
+  const realTrees = map.real && (await loadRealTrees(map.real, terrain, keepOut, opts.realAssets));
+  assertLive(signal);
   const trees = realTrees ? outerForest(map, terrain, realTrees, map.flightSize ?? map.size) : scatterTrees(map, terrain, hb.surface, B.footprints, flow);
-  // 画面用的最细一层换成压平停机坪之后的高度，和物理碰撞面是同一份数据
-  const realView = real && { ...real, levels: [{ ...real.levels[0], data: terrain.data }, ...real.levels.slice(1)] };
   const movers = makeMovers(map, (x, z) => terrain.heightAt(x, z), ctx.ground);
-  const world: WorldData = { map, terrain, surface: hb.surface, flow, builder: B, colliders: B.colliders, trees, pads, ctx, real: realView, movers, macro: shaped?.macro };
+  const world: WorldData = { map, terrain, surface: hb.surface, flow, builder: B, colliders: B.colliders, trees, pads, ctx, real, movers, macro: shaped?.macro };
   resolveAutoAltitudes(world);
   attachPickupsToNodes(world);
   progress?.(0.8, tr('完成'));

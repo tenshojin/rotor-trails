@@ -1,9 +1,62 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GRAND_CANYON } from '../src/maps/grandcanyon';
+import { HiRing } from '../src/render/hiRing';
 import { packLum } from '../src/render/terrainLayers';
-import { hasTile, ringOrigin, ringRadius, RingTiles, type HiIndex, type TileIo } from '../src/world/hiTiles';
+import { hasTile, parseHiIndex, ringOrigin, ringRadius, RingTiles, type HiIndex, type TileIo } from '../src/world/hiTiles';
 
 const INDEX: HiIndex = { tile: 160, px: 512, n: 64, sun: [100, 41] };
+
+describe('optional aerial tiles', () => {
+  it('releases an allocated texture if its optional GPU pipeline cannot initialize', async () => {
+    const gpu = { destroy: vi.fn() };
+    const renderer = {
+      backend: { isWebGPUBackend: true, device: {
+        limits: { maxTextureDimension2D: 4096 }, createTexture: () => gpu,
+        createShaderModule: () => ({}), createRenderPipeline: () => { throw new Error('GPU pipeline rejected'); },
+      } },
+    } as unknown as Parameters<typeof HiRing.create>[0];
+    vi.stubGlobal('location', { search: '' });
+    vi.stubGlobal('document', { baseURI: 'https://example.com/' });
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(INDEX)));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await HiRing.create(renderer, GRAND_CANYON.real!, 4)).toBeNull();
+      expect(gpu.destroy).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rejects malformed or oversized index data before allocating a GPU texture', () => {
+    expect(parseHiIndex(INDEX, 8, 4096)).not.toBeNull();
+    expect(parseHiIndex(INDEX, 10, 4096)).toBeNull();
+    expect(parseHiIndex({ ...INDEX, tile: 0 }, 8, 4096)).toBeNull();
+    expect(parseHiIndex({ ...INDEX, have: ['zz'] }, 8, 4096)).toBeNull();
+    expect(parseHiIndex('a CDN error page', 8, 4096)).toBeNull();
+  });
+
+  it('falls back to base imagery if an upload throws and releases the bitmap once', async () => {
+    const io = new FakeIo();
+    vi.spyOn(io, 'upload').mockImplementationOnce(() => { throw new Error('GPU rejected tile'); });
+    const ring = new RingTiles(INDEX, 4, io);
+    try {
+      ring.update(0, 0, 0.016);
+      await io.arrive();
+      expect(() => ring.update(0, 0, 0.016)).not.toThrow();
+      expect(io.uploaded).toHaveLength(0);
+      expect(io.dropped).toHaveLength(1);
+      expect(ring.weights.every((weight) => weight === 0)).toBe(true);
+      await settle(ring, io, 0, 0);
+      expect(io.uploaded).toHaveLength(15);
+      ring.update(0, 0, 10);
+      await settle(ring, io, 0, 0);
+      expect(io.uploaded).toHaveLength(16);
+    } finally {
+      ring.dispose();
+    }
+  });
+});
 
 /** 假的下载和上传：手动决定每一块什么时候到 */
 class FakeIo implements TileIo<string> {

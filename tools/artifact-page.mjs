@@ -23,7 +23,7 @@ const pick = (re, what) => {
 const title = pick(/<title>([\s\S]*?)<\/title>/, '<title>');
 const headStyle = pick(/<head>[\s\S]*?<style>([\s\S]*?)<\/style>/, '加载画面样式');
 const entry = pick(/<script type="module" crossorigin src="\.\/(assets\/[^"]+\.js)"><\/script>/, '入口脚本');
-const cssHref = pick(/<link rel="stylesheet" crossorigin href="\.\/(assets\/[^"]+\.css)">/, '样式表');
+const cssHref = pick(/<link rel="preload" as="style" crossorigin href="\.\/(assets\/[^"]+\.css)">/, '样式表');
 const body = pick(/<body>([\s\S]*?)<\/body>/, '<body>').replace(/<script type="module"[\s\S]*?<\/script>/g, '').trim();
 // 预加载的分块（three、rapier）：和入口一起开始下载。不带 crossorigin，和下面的入口脚本一样，否则浏览器会再下一遍
 const preloads = [...html.matchAll(/<link rel="modulepreload" crossorigin href="\.\/(assets\/[^"]+\.js)">/g)].map((m) => `<link rel="modulepreload" href="${m[1]}">`).join('\n');
@@ -41,6 +41,8 @@ const media = ['models', 'textures', 'draco', 'ui'].filter((d) => fs.existsSync(
 const outDir = path.dirname(path.resolve(out));
 const files = [];
 for (const f of media) {
+  // The single-upload model batch only ships the original scenery pack.
+  if (f.startsWith('models/compact/')) continue;
   if (!f.endsWith('.glb')) {
     files.push([f, `dist/${f}`]);
     continue;

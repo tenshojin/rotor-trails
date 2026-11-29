@@ -4,7 +4,6 @@
 import './ui/style.css';
 import { App } from './game/app';
 import { initPhysics } from './sim/physics';
-import { UI } from './ui/menus';
 import { tr } from './i18n';
 
 let currentApp: App | null = null;
@@ -26,33 +25,29 @@ function webgl2Supported(): boolean {
   }
 }
 
-/** index.html 里的静态加载画面（脚本下载期间显示） */
-function hideSplash(): void {
-  document.getElementById('boot-splash')?.remove();
-}
-
 export async function boot(): Promise<void> {
   const root = document.getElementById('app')!;
-  if (!webgl2Supported()) {
-    hideSplash();
-    new UI(root).compatError(tr('当前浏览器或显卡不支持 WebGL2，或者硬件加速已被关闭。'));
+  const status = window.__rotorBoot;
+  // WebGPU and WebGL2 are alternative backends. Avoid allocating a throwaway
+  // WebGL context (or rejecting a WebGPU-capable device) on the WebGPU path.
+  if ((!navigator.gpu || new URLSearchParams(location.search).get('backend') === 'webgl') && !webgl2Supported()) {
+    status?.fail(tr('当前浏览器或显卡不支持 WebGL2，或者硬件加速已被关闭。'));
     return;
   }
   if (typeof WebAssembly !== 'object') {
-    hideSplash();
-    new UI(root).compatError(tr('当前浏览器不支持 WebAssembly，无法运行物理引擎。'));
+    status?.fail(tr('当前浏览器不支持 WebAssembly，无法运行物理引擎。'), false);
     return;
   }
   try {
+    status?.stage('physics');
     await initPhysics();
   } catch (e) {
     if (bootDisposed) return;
-    hideSplash();
-    new UI(root).compatError(tr('物理引擎初始化失败：') + String(e));
+    status?.fail(tr('物理引擎初始化失败：') + String(e));
     return;
   }
   if (bootDisposed) return;
-  hideSplash();
+  status?.stage('graphics');
   try {
     // Renderer/audio/input construction can also fail; keep the recovery screen
     // available instead of leaving an empty page with an unhandled rejection.
@@ -66,8 +61,6 @@ export async function boot(): Promise<void> {
     currentApp = null;
     if (bootDisposed) return;
     console.error(e);
-    hideSplash();
-    root.replaceChildren();
-    new UI(root).compatError(tr('启动失败：') + String(e));
+    status?.fail(tr('启动失败：') + String(e));
   }
 }

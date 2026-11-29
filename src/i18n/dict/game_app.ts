@@ -3,6 +3,14 @@
 import type { Table } from '../index.ts';
 
 const table: Table = {
+  '提交首批画面': ['Preparing the first draw calls', '最初の描画を準備中'],
+  '准备天空光照': ['Preparing sky lighting', '空のライティングを準備中'],
+  '绘制首帧': ['Drawing the first frames', '最初のフレームを描画中'],
+  '等待显卡完成绘制': ['Waiting for the GPU to finish', 'GPU の描画完了を待機中'],
+  '{0} · {1} 秒': ['{0} · {1}s', '{0} · {1} 秒'],
+  '正在取消加载': ['Cancelling loading', '読み込みを中止中'],
+  '上次加载停在「{0}」。已保存的进度不受影响。': ['Loading stopped at “{0}”. Your saved progress is unchanged.', '「{0}」で読み込みが止まりました。保存済みの進行状況はそのままです。'],
+  '重试下载 {0}（第 {1} 次）：{2} / {3} MB': ['Retrying {0} (attempt {1}): {2} / {3} MB', '{0} のダウンロードを再試行（{1} 回目）：{2} / {3} MB'],
   '为保持流畅，渲染分辨率自动调到 {0}%': ['Render resolution adjusted to {0}% for smoother play.', '動作を滑らかにするため、描画解像度を {0}% に調整しました。'],
   '浏览器当前使用集成显卡（{0}），画面可能卡顿。电脑有独立显卡时：Windows 设置 → 系统 → 屏幕 → 显示卡，把浏览器设为“高性能”，重启浏览器即可。': ['The browser is running on integrated graphics ({0}), so the game may stutter. If your computer has a dedicated graphics card: open Windows Settings → System → Display → Graphics, set the browser to “High performance”, then restart the browser.', 'ブラウザが内蔵グラフィックス（{0}）で動いているため、動きがカクつくことがあります。専用グラフィックカードがある場合は、Windows の設定 → システム → ディスプレイ → グラフィックス でブラウザを「高パフォーマンス」に設定し、ブラウザを再起動してください。'],
   '浏览器没有用上显卡，正在用软件模拟（{0}），游戏会非常卡。请在浏览器设置里打开“硬件加速”（“使用图形加速功能”），然后重启浏览器；Linux 上还要先装好显卡驱动。': ['Your browser is not using the graphics card; it is emulating one in software ({0}), so the game will be very slow. Turn on hardware acceleration in the browser settings (“Use graphics acceleration when available”) and restart the browser. On Linux, install your graphics drivers first.', 'ブラウザがグラフィックカードを使っておらず、ソフトウェアで代用しています（{0}）。動作がとても重くなります。ブラウザの設定で「ハードウェア アクセラレーション」（「グラフィック アクセラレーションが使用可能な場合は使用する」）をオンにして、ブラウザを再起動してください。Linux ではグラフィックドライバーも先に入れてください。'],
@@ -34,7 +42,6 @@ const table: Table = {
   '手柄已连接': ['Gamepad connected', 'ゲームパッドを接続しました'],
   '手柄断开了，已暂停': ['Gamepad disconnected. Game paused', 'ゲームパッドの接続が切れたため、ポーズしました'],
   '手柄断开了': ['Gamepad disconnected', 'ゲームパッドの接続が切れました'],
-  '关卡未能加载完成。请稍后重新选择任务；也可以在设置中降低画质后重试。已保存的进度不受影响。': ['The map could not finish loading. Please choose the mission again in a moment, or lower the graphics quality in Settings and retry. Your saved progress is not affected.', 'マップを読み込めませんでした。少し待ってからもう一度ミッションを選ぶか、設定で画質を下げてお試しください。保存済みの進行状況に影響はありません。'],
   '下载地形数据 {0} / {1} MB': ['Downloading terrain data {0} / {1} MB', '地形データをダウンロード中 {0} / {1} MB'],
   '初始化物理': ['Starting physics', '物理エンジンを初期化中'],
   '编译着色器（第一次进入会慢一些）': ['Compiling shaders (slower the first time)', 'シェーダーをコンパイル中（初回は少し時間がかかります）'],
@@ -55,7 +62,6 @@ const table: Table = {
   '跟着屏幕下方的提示做，每次只学一个动作。': ['Follow the prompts at the bottom of the screen. You learn one move at a time.', '画面下のガイドに沿って進めます。一度に覚える動作はひとつだけです。'],
   '没有任务，没有计时。想去哪儿就去哪儿，懒得飞就按 <kbd>{0}</kbd> 让它自己飞。': ['No missions, no timer. Go wherever you like, and when you\'d rather just watch, press <kbd>{0}</kbd> and let it fly itself.', 'ミッションなし、時間制限なし。好きなところへどうぞ。飛ぶのが面倒になったら <kbd>{0}</kbd> で自動飛行に任せられます。'],
   '着色器编译': ['Shader compilation', 'シェーダーのコンパイル'],
-  '显卡准备': ['Graphics setup', 'グラフィックの準備'],
   '教学': ['Tutorial', 'チュートリアル'],
   '鼠标锁定不可用：按住鼠标拖动或使用方向键观察': ['Mouse lock is unavailable: hold the mouse button and drag, or use the arrow keys, to look around', 'マウスロックが使えません。マウスボタンを押したままドラッグするか、矢印キーで見回してください'],
   '自动巡航：开启。动任何一个飞行键就交回给你': ['Auto-cruise on. Touch any flight control to take over', 'オートクルーズ：オン。操縦キーに触れると操縦が戻ります'],

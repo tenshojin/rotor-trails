@@ -18,7 +18,6 @@ import {
   floor,
   fract,
   int,
-  ivec2,
   length,
   max,
   min,
@@ -31,7 +30,6 @@ import {
   smoothstep,
   step,
   texture,
-  textureLoad,
   time,
   uniform,
   uv,
@@ -44,6 +42,7 @@ import { HELI } from '../config/flight';
 import type { TreeType } from '../maps/types';
 import type { RingTree } from '../sim/session';
 import type { RealData, RealGrid } from '../world/realData';
+import { gridTexel } from './realHeightTexture';
 import { FOG, gustAt, WASH, WIND } from './atmosphere';
 import type { HiRing } from './hiRing';
 import { getNoiseTexture } from './textures';
@@ -437,7 +436,7 @@ export class RealScatter {
       const iz = floor(fz).toVar();
       const tx = fx.sub(ix).toVar();
       const tz = fz.sub(iz).toVar();
-      const load = (a: N<'float'>, b: N<'float'>): N<'float'> => textureLoad(tex, ivec2(int(max(min(a, last), 0.0)), int(max(min(b, last), 0.0)))).r;
+      const load = (a: N<'float'>, b: N<'float'>): N<'float'> => gridTexel(tex, l.res, int(max(min(a, last), 0.0)), int(max(min(b, last), 0.0)));
       const a = load(ix, iz);
       const b = load(ix.add(1.0), iz).toVar();
       const c = load(ix, iz.add(1.0)).toVar();

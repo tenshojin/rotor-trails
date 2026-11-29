@@ -10,6 +10,7 @@ interface Primitive {
   extensions?: { KHR_draco_mesh_compression?: { bufferView: number; attributes: Record<string, number> } };
 }
 interface Asset {
+  images?: Array<{ bufferView: number }>;
   meshes: Array<{ name?: string; primitives: Primitive[] }>;
   materials?: Record<string, unknown>[];
   accessors: Array<{ count: number; type: string; componentType: number; bufferView?: number; byteOffset?: number }>;
@@ -58,6 +59,27 @@ function textureSlots(value: Record<string, unknown>, prefix = ''): TextureSlot[
 }
 
 const files = fs.readdirSync(path.join(process.cwd(), 'public/models')).filter((name) => name.endsWith('.glb'));
+describe('compact scenery packs', () => {
+  for (const file of files.filter(name => name.startsWith('props_'))) it(`${file}: changes only texture payloads`, () => {
+    const original = readAsset(file);
+    const compact = readAsset('compact/' + file);
+    expect(compact.asset.meshes).toEqual(original.asset.meshes);
+    expect(compact.asset.materials).toEqual(original.asset.materials);
+    expect(compact.asset.accessors).toEqual(original.asset.accessors);
+    expect(compact.asset.images).toEqual(original.asset.images);
+    const imageViews = new Set(original.asset.images!.map(image => image.bufferView));
+    const view = (pack: typeof original, i: number) => {
+      const { byteOffset = 0, byteLength } = pack.asset.bufferViews[i];
+      expect(byteOffset + byteLength).toBeLessThanOrEqual(pack.binary.length);
+      return pack.binary.subarray(byteOffset, byteOffset + byteLength);
+    };
+    for (let i = 0; i < original.asset.bufferViews.length; i++) {
+      if (imageViews.has(i)) expect(view(compact, i).toString('ascii', 8, 12)).toBe('WEBP');
+      else expect(view(compact, i).equals(view(original, i))).toBe(true);
+    }
+    expect(compact.binary.length).toBeLessThan(original.binary.length * 0.75);
+  });
+});
 describe('shipped model texture coordinates', () => {
   for (const file of files) it(`${file}: every textured primitive has valid matching UV coordinates`, () => {
     const { asset } = readAsset(file);

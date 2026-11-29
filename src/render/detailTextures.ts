@@ -3,7 +3,7 @@
 
 import * as THREE from 'three/webgpu';
 import { abs, cameraViewMatrix, dot, float, Fn, int, max, mix, normalize, normalViewGeometry, normalWorld, positionWorld, pow, sqrt, struct, texture, vec3, vec4 } from 'three/tsl';
-import { loadBitmapBatch } from './bitmapBatch';
+import { loadOptionalBitmaps } from './optionalBitmaps';
 
 export const DETAIL = { plaster: 0, concrete: 1, corrugated: 2, planks: 3, stone: 4, drystone: 5 } as const;
 /** 各层一个平铺单元的尺寸（米） */
@@ -22,7 +22,7 @@ export function loadDetailTextures(): Promise<THREE.DataArrayTexture | null> {
       cv.width = cv.height = size;
       const g = cv.getContext('2d', { willReadFrequently: true })!;
       const data = new Uint8Array(size * size * 4 * NAMES.length);
-      bmps = await loadBitmapBatch(NAMES.map((n) => `textures/detail/${n}.webp`));
+      bmps = await loadOptionalBitmaps(NAMES.map((n) => `textures/detail/${n}.webp`));
       bmps.forEach((b, i) => {
         g.drawImage(b, 0, 0, size, size);
         data.set(g.getImageData(0, 0, size, size).data, i * size * size * 4);

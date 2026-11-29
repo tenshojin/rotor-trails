@@ -3,6 +3,27 @@ import { waitForOperation } from '../src/game/pending';
 
 afterEach(() => vi.useRealTimers());
 
+it('切后台时暂停超时预算；回到前台继续计算剩余时间', async () => {
+  vi.useFakeTimers();
+  const tab = Object.assign(new EventTarget(), { hidden: false });
+  vi.stubGlobal('document', tab);
+  try {
+    const pending = waitForOperation(new Promise(() => {}), new AbortController().signal, 2000, 'GPU');
+    const check = expect(pending).rejects.toThrow('GPU超时');
+    await vi.advanceTimersByTimeAsync(500);
+    tab.hidden = true;
+    tab.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(vi.getTimerCount()).toBe(0);
+    tab.hidden = false;
+    tab.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await check;
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it('已停止的实例即使操作已完成也不会继续', async () => {
   const owner = new AbortController();
   owner.abort();

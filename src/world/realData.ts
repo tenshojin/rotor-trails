@@ -2,6 +2,9 @@
 // 文件格式：gzip 压缩的 Uint16 小端序列。按行存差分（相邻两格的高度差，之字形编码成无符号数），
 // 真实地形相邻格差得不大，这样压缩率比直接存高度高一倍。解码：累加差分 × 量化步长 + 基准高度。
 
+import { RealAssetLoad } from './realAssets';
+import { assertLive } from '../core/abortable';
+export { RealAssetLoad } from './realAssets';
 import { Heightfield } from '../sim/terrain';
 import type { MapDef, RealBridgeDef, RealBuildingDef, RealLevelDef, RealTerrainDef, TreeType } from '../maps/types';
 import { packTrees, TREE_TYPES, type TreeSet } from './vegetation';
@@ -33,7 +36,9 @@ export function decodeGrid(bytes: ArrayBuffer, def: RealLevelDef): RealGrid {
   const n = def.res;
   const src = new Uint16Array(bytes);
   if (src.length !== n * n) throw new Error(`高程文件大小不对：${src.length} / ${n * n}`);
-  const out = new Float32Array(n * n);
+  // A limited GPU may need a few padding texels for a 2D-array upload. Reserve
+  // 128 KiB so that packing a 64 MiB grid does not allocate a second copy.
+  const out = new Float32Array(n * n + (n > 2048 ? 32768 : 0)).subarray(0, n * n);
   const q = def.step;
   for (let z = 0; z < n; z++) {
     // 每行第一格相对上一行第一格，其余相对左边一格
@@ -48,11 +53,13 @@ export function decodeGrid(bytes: ArrayBuffer, def: RealLevelDef): RealGrid {
   return { size: def.size, res: n, cell: def.size / (n - 1), half: def.size / 2, data: out };
 }
 
-async function fetchGrid(base: string, def: RealLevelDef): Promise<RealGrid> {
-  const res = await fetch(new URL(base + def.heights, document.baseURI).href);
-  if (!res.ok) throw new Error(`高程数据下载失败：${def.heights}（${res.status}）`);
-  const bytes = await res.arrayBuffer();
-  return decodeGrid(await gunzip(bytes), def);
+async function fetchGrid(assets: RealAssetLoad, def: RealLevelDef): Promise<RealGrid> {
+  const blob = await assets.read(def.heights);
+  const compressed = await blob.arrayBuffer();
+  assertLive(assets.signal);
+  const bytes = await gunzip(compressed);
+  assertLive(assets.signal);
+  return decodeGrid(bytes, def);
 }
 
 /** 文件是 gzip 压缩的。有的服务器会替浏览器解开，有的不会，所以看文件头再决定 */
@@ -90,11 +97,13 @@ export function bridgeDeckY(terrain: Heightfield, b: RealBridgeDef): number {
 }
 
 /** 真实的树：位置是从航拍上一棵一棵认出来的 */
-export async function loadRealTrees(def: RealTerrainDef, terrain: Heightfield, keepOut: Array<[number, number, number]>): Promise<TreeSet | null> {
+export async function loadRealTrees(def: RealTerrainDef, terrain: Heightfield, keepOut: Array<[number, number, number]>, assets = new RealAssetLoad(def)): Promise<TreeSet | null> {
   if (!def.trees) return null;
-  const res = await fetch(new URL(def.base + def.trees, document.baseURI).href);
-  if (!res.ok) throw new Error(`树的数据下载失败：${res.status}`);
-  const bytes = await gunzip(await res.arrayBuffer());
+  const compressed = await (await assets.read(def.trees)).arrayBuffer();
+  assertLive(assets.signal);
+  const bytes = await gunzip(compressed);
+  assertLive(assets.signal);
+  if (bytes.byteLength % 6) throw new Error('Invalid tree data: ' + def.trees);
   const n = bytes.byteLength / 6;
   const xz = new Uint16Array(bytes, 0, n * 2);
   const meta = new Uint8Array(bytes, n * 4, n * 2);
@@ -202,62 +211,10 @@ export function buildRealData(def: RealTerrainDef, levels: RealGrid[]): RealData
   };
 }
 
-/** 第一次进这张图要下几十兆，加载器一个个读文件时进度条是不动的，玩家以为卡死了。
- * 这里先把文件都拉一遍，进度按字节走；后面的加载直接读浏览器缓存。中途出错不要紧，真正加载时会再报 */
-export async function downloadRealFiles(def: RealTerrainDef, onProgress: (done: number, total: number) => void, signal?: AbortSignal): Promise<void> {
-  const names = [...new Set([...def.levels.flatMap((l) => [l.heights, l.image]), def.trees, def.strata?.image, def.aux, def.auxMid, def.scatter].filter((n): n is string => !!n))];
-  const known = new Map<string, number>();
-  let done = 0;
-  let next = 0;
-  const active = (): void => { if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError'); };
-  const report = (): void => {
-    active();
-    let total = 0;
-    for (const v of known.values()) total += v;
-    // 响应头还没全到的时候，总量按地图写的估
-    onProgress(done, Math.max(total, def.bytes ?? 0, done));
-  };
-  // 最多同时下 4 个：手机、慢网络上几十兆的文件一起开下，谁都下不快；中途退出（回主菜单、显卡断了）就停
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      active();
-      const name = names[next++];
-      if (name === undefined) return;
-      try {
-        const res = await fetch(new URL(def.base + name, document.baseURI).href, { signal });
-        if (!res.ok) { await res.body?.cancel(); continue; }
-        const size = Number(res.headers.get('content-length'));
-        if (size > 0) known.set(name, size);
-        const reader = res.body?.getReader();
-        if (!reader) continue;
-        try {
-          for (;;) {
-            active();
-            const { done: end, value } = await reader.read();
-            if (end) break;
-            done += value.byteLength;
-            report();
-          }
-        } finally {
-          reader.releaseLock();
-        }
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        // 这里只是先拉进浏览器缓存：出错不要紧，真正加载的时候会报
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(4, names.length) }, worker));
-}
-
-const cache = new Map<string, Promise<RealData>>();
-
-export function loadRealData(def: RealTerrainDef): Promise<RealData> {
-  let p = cache.get(def.base);
-  if (!p) {
-    p = Promise.all(def.levels.map((l) => fetchGrid(def.base, l))).then((levels) => buildRealData(def, levels));
-    cache.set(def.base, p);
-    p.catch(() => cache.delete(def.base));
-  }
-  return p;
+/** WorldData already owns these large decoded grids for the lifetime of the map.
+ * Keeping another strong reference here prevented the previous canyon from being collected. */
+export async function loadRealData(def: RealTerrainDef, assets = new RealAssetLoad(def)): Promise<RealData> {
+  const levels = await Promise.all(def.levels.map((l) => fetchGrid(assets, l)));
+  assertLive(assets.signal);
+  return buildRealData(def, levels);
 }

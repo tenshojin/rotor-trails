@@ -6,8 +6,9 @@
 // 法线不用顶点法线：高度差在 CPU 上算成一张带 mipmap 的法线图，远处的粗网格上也有细节，太阳一动整个峡谷的明暗都跟着变。
 
 import * as THREE from 'three/webgpu';
-import { abs, attribute, Break, cameraPosition, cameraViewMatrix, clamp, dot, float, floor, Fn, fract, If, int, interleavedGradientNoise, ivec2, length, Loop, max, min, mix, mod, normalize, normalWorld, positionGeometry, positionWorld, pow, screenCoordinate, smoothstep, sqrt, step, texture, textureLoad, time, vec2, vec3, vec4 } from 'three/tsl';
+import { abs, attribute, Break, cameraPosition, cameraViewMatrix, clamp, dot, float, floor, Fn, fract, If, int, interleavedGradientNoise, length, Loop, max, mix, mod, normalize, normalWorld, positionGeometry, positionWorld, pow, screenCoordinate, smoothstep, sqrt, step, texture, time, vec2, vec3, vec4 } from 'three/tsl';
 import type { RealData, RealGrid } from '../world/realData';
+import { gridTexel, heightTexture } from './realHeightTexture';
 import { FOG } from './atmosphere';
 import { disposeTextures } from './disposeTextures';
 import type { HiRing, HiSample } from './hiRing';
@@ -37,7 +38,7 @@ interface Level {
   depth: number;
   /** minY, maxY 的金字塔：mm[k] 是第 k 级，每块两个数 */
   mm: Float32Array[];
-  height: THREE.DataTexture;
+  height: THREE.DataTexture | THREE.DataArrayTexture;
   normal: THREE.DataTexture;
   mesh: THREE.Mesh;
   geo: THREE.InstancedBufferGeometry;
@@ -84,19 +85,23 @@ function patchGeometry(): { position: THREE.BufferAttribute; index: THREE.Buffer
 }
 
 /** 高度差算成法线图：R、G 是法线的 x、z，y 由它们算回来。8 位够用：影像本身的细节盖住了量化 */
-function normalTexture(g: RealGrid): THREE.DataTexture {
-  const n = g.res;
+function normalTexture(g: RealGrid, limit: number): THREE.DataTexture {
+  const n = Math.min(g.res, limit);
+  const last = g.res - 1;
+  const stride = last / (n - 1);
   const out = new Uint8Array(n * n * 2);
   const d = g.data;
   const k = 1 / (2 * g.cell);
   for (let z = 0; z < n; z++) {
-    const zu = z > 0 ? z - 1 : z;
-    const zd = z < n - 1 ? z + 1 : z;
+    const gz = Math.round(z * stride);
+    const zu = Math.max(0, gz - 1);
+    const zd = Math.min(last, gz + 1);
     for (let x = 0; x < n; x++) {
-      const xl = x > 0 ? x - 1 : x;
-      const xr = x < n - 1 ? x + 1 : x;
-      const sx = (d[z * n + xr] - d[z * n + xl]) * k;
-      const sz = (d[zd * n + x] - d[zu * n + x]) * k;
+      const gx = Math.round(x * stride);
+      const xl = Math.max(0, gx - 1);
+      const xr = Math.min(last, gx + 1);
+      const sx = (d[gz * g.res + xr] - d[gz * g.res + xl]) * k;
+      const sz = (d[zd * g.res + gx] - d[zu * g.res + gx]) * k;
       const m = 1 / Math.sqrt(1 + sx * sx + sz * sz);
       const o = (z * n + x) * 2;
       out[o] = Math.round((-sx * m * 0.5 + 0.5) * 255);
@@ -110,16 +115,6 @@ function normalTexture(g: RealGrid): THREE.DataTexture {
   t.generateMipmaps = true;
   t.anisotropy = 8;
   t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
-  t.needsUpdate = true;
-  return t;
-}
-
-function heightTexture(g: RealGrid): THREE.DataTexture {
-  const t = new THREE.DataTexture(g.data, g.res, g.res, THREE.RedFormat, THREE.FloatType);
-  t.name = 'RealHeight';
-  t.magFilter = THREE.NearestFilter;
-  t.minFilter = THREE.NearestFilter;
-  t.generateMipmaps = false;
   t.needsUpdate = true;
   return t;
 }
@@ -195,12 +190,13 @@ export class RealTerrain {
     private readonly layers: TerrainLayers | null,
     /** 30 厘米影像，只有核心区用 */
     private readonly hi: HiRing | null = null,
+    maxTexture = 8192, normalLimit = maxTexture,
   ) {
     const { position, index } = patchGeometry();
     const grids = data.levels;
     grids.forEach((g, i) => {
-      const height = heightTexture(g);
-      const normal = normalTexture(g);
+      const height = heightTexture(g, maxTexture);
+      const normal = normalTexture(g, Math.min(normalLimit, maxTexture));
       const geo = new THREE.InstancedBufferGeometry();
       geo.setAttribute('position', position);
       geo.setIndex(index);
@@ -265,7 +261,7 @@ export class RealTerrain {
       const st = p.z;
       const ix = p.x.add(v.x.mul(st)).toVar();
       const iz = p.y.add(v.z.mul(st)).toVar();
-      const load = (a: N<'float'>, b: N<'float'>): N<'float'> => textureLoad(lv.height, ivec2(int(min(a, last)), int(min(b, last)))).r;
+      const load = (a: N<'float'>, b: N<'float'>): N<'float'> => gridTexel(lv.height, g.res, int(clamp(a, 0, last)), int(clamp(b, 0, last)));
       const h0 = load(ix, iz).toVar();
       // 粗一级网格上这个顶点的高度：奇数顶点落在粗网格的边上，取两头的平均。斜边的方向和三角剖分一致
       const oi = mod(v.x, 2.0);
@@ -560,7 +556,7 @@ export class RealTerrain {
             const q = P.add(Rd.mul(t)).toVar();
             const hx = int(clamp(q.x.add(g.half).div(g.cell), 0.0, last));
             const hz = int(clamp(q.z.add(g.half).div(g.cell), 0.0, last));
-            If(q.y.lessThan(textureLoad(lv.height, ivec2(hx, hz)).r), () => {
+            If(q.y.lessThan(gridTexel(lv.height, g.res, hx, hz)), () => {
               out.assign(vec3(q.xz.div(g.size).add(0.5), 1.0));
               Break();
             });

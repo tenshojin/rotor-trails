@@ -76,7 +76,8 @@ export class HeliModel {
   /** Blender 外观的桨叶网格（高速旋转时不投影） */
   private glbBlades: THREE.Mesh[] = [];
   /** 外观模型加载完成（失败也会 resolve，extLoaded 为 false） */
-  readonly ready: Promise<void>;
+  get ready(): Promise<void> { return this.startLoading(); }
+  private loadJob?: Promise<void>;
   /** 拍照：相当于快门很快，桨叶一片一片定住，不是虚的 */
   get frozen(): boolean {
     return this.stopped;
@@ -95,7 +96,7 @@ export class HeliModel {
   private stopped = false;
   private usesLivery = false;
 
-  constructor() {
+  constructor({ deferAssets = false }: { deferAssets?: boolean } = {}) {
     const body = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38, metalness: 0.25 });
     const dark = new THREE.MeshStandardMaterial({ color: 0x23272d, roughness: 0.6, metalness: 0.4 });
     const glass = new THREE.MeshStandardMaterial({ color: 0x1a2a38, roughness: 0.05, metalness: 0.6, transparent: true, opacity: 0.55, envMapIntensity: 2 });
@@ -271,7 +272,11 @@ export class HeliModel {
     this.root.traverse((object) => {
       if ((object as THREE.Mesh).isMesh) this.geos.add((object as THREE.Mesh).geometry);
     });
-    this.ready = this.loadExt().catch((e) => console.warn('外观模型加载失败，使用程序外观：', e));
+    if (!deferAssets) void this.startLoading();
+  }
+
+  startLoading(): Promise<void> {
+    return this.loadJob ??= this.disposed ? Promise.resolve() : this.loadExt().catch((e) => console.warn('外观模型加载失败，使用程序外观：', e));
   }
 
   /** 加载 Blender 外观模型；成功后隐藏程序生成的外观（失败时保留，游戏照常可玩）。 */

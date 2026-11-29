@@ -6,6 +6,7 @@
 //   · 岩石浮雕图（全局一张，可平铺）：脊状分形噪声的法线与高度，三平面投影到岩壁上，给光滑的山体加出棱角。
 
 import * as THREE from 'three/webgpu';
+import { loadOptionalBitmaps } from './optionalBitmaps';
 import type { Heightfield } from '../sim/terrain';
 import { terrainMacroData } from '../world/terrainMacroData';
 import { layerTable, type RockFormDef } from '../world/rockForm';
@@ -122,9 +123,7 @@ export function loadBlockRelief(): Promise<void> {
 }
 
 async function fetchRelief(file: string): Promise<{ data: Uint8Array; width: number; height: number }> {
-  const r = await fetch(new URL(file, document.baseURI).href);
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const bmp = await createImageBitmap(await r.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none', imageOrientation: 'none' });
+  const [bmp] = await loadOptionalBitmaps([file]);
   try {
     const cv = document.createElement('canvas');
     cv.width = bmp.width;

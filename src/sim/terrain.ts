@@ -216,7 +216,7 @@ export class HeightBuilder {
   readonly surface: Uint8Array;
 
   /** data、surface：接着用已经算好的高度和地表掩码（后台线程算好传回来的，见 world/worldgen.ts） */
-  constructor(size: number, res: number, data?: Float32Array, surface?: Uint8Array) {
+  constructor(size: number, res: number, data?: Float32Array, surface?: Uint8Array | false) {
     this.size = size;
     this.res = res;
     this.cell = size / (res - 1);
@@ -224,7 +224,9 @@ export class HeightBuilder {
     if (data && data.length !== res * res) throw new Error('高度数据的大小不对');
     if (surface && surface.length !== res * res * 4) throw new Error('地表掩码的大小不对');
     this.data = data ?? new Float32Array(res * res);
-    this.surface = surface ?? new Uint8Array(res * res * 4);
+    // Aerial terrain with surveyed vegetation uses its own low-resolution material
+    // mask. Do not allocate or paint a procedural RGBA layer nobody reads.
+    this.surface = surface === false ? new Uint8Array(0) : surface ?? new Uint8Array(res * res * 4);
   }
 
   x(ix: number): number {
@@ -468,6 +470,7 @@ export class HeightBuilder {
 
   /** 写地表掩码通道（取最大值），fn 返回 0..1。 */
   paint(channel: 0 | 1 | 2 | 3, fn: (x: number, z: number, h: number) => number): this {
+    if (!this.surface.length) return this;
     const r = this.res;
     for (let iz = 0; iz < r; iz++) {
       const z = this.z(iz);
@@ -485,6 +488,7 @@ export class HeightBuilder {
 
   /** 沿折线绘制地表掩码（道路、河岸）。 */
   paintPath(channel: 0 | 1 | 2 | 3, points: Vec2[], width: number, feather: number, strength = 1): this {
+    if (!this.surface.length) return this;
     // 只在路径的外接范围内算（村子里的小路有几百条，不能每条都扫一遍整张地图）
     const path = densifyPath(points, 6);
     const r = this.res;
@@ -543,6 +547,7 @@ export class HeightBuilder {
   }
 
   paintCircle(channel: 0 | 1 | 2 | 3, cx: number, cz: number, radius: number, feather: number, strength = 1): this {
+    if (!this.surface.length) return this;
     const r = this.res;
     const R = radius + feather;
     const ix0 = clamp(Math.floor((cx - R + this.half) / this.cell), 0, r - 1);
@@ -564,6 +569,7 @@ export class HeightBuilder {
 
   /** 旋转矩形（田地、院子）：中心 (cx, cz)、朝向 rot（与道具的 rotY 相同）、半宽 hw / 半深 hd；只遍历外接范围。 */
   paintRect(channel: 0 | 1 | 2 | 3, cx: number, cz: number, rot: number, hw: number, hd: number, feather: number, strength = 1): this {
+    if (!this.surface.length) return this;
     const r = this.res;
     const ext = Math.hypot(hw, hd) + feather;
     const i0 = Math.max(0, Math.floor(((cx - ext + this.size / 2) / this.size) * (r - 1)));

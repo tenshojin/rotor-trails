@@ -44,6 +44,9 @@
       #boot-splash {
         position: fixed;
         inset: 0;
+        z-index: 100;
+        background: #0b1622;
+        overflow: auto;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -73,6 +76,13 @@
         background: #38e8ff;
         animation: boot-move 1.2s ease-in-out infinite;
       }
+      #boot-splash [hidden] { display: none !important; }
+      #boot-splash button {
+        font: inherit; padding: 6px 16px; color: #dffaff; background: #193948;
+        border: 1px solid #74afbd; border-radius: 6px; cursor: pointer;
+      }
+      #boot-detail { max-width: 50ch; overflow-wrap: anywhere; }
+      @media (prefers-reduced-motion: reduce) { #boot-splash .bar i { animation: none; } }
       @keyframes boot-move {
         from {
           transform: translateX(-100%);
@@ -82,17 +92,30 @@
         }
       }
     </style>
+    <script>
+      // Production puts the module in <head>: its download can fail before the splash exists.
+      window.__watchRotorEntry = function (e) {
+        var t = e.target;
+        if (t && t.tagName === 'SCRIPT' && t.type === 'module') window.__rotorEntryFailed = true;
+      };
+      window.addEventListener('error', window.__watchRotorEntry, true);
+    </script>
   </head>
   <body>
     <div id="app">
       <div id="boot-splash">
         <b id="boot-title">ROTOR TRAILS · 旋翼航迹</b>
-        <div class="bar"><i></i></div>
-        <div id="boot-msg">正在加载游戏（首次约 2 MB，之后会使用浏览器缓存）…</div>
+        <div class="bar" aria-hidden="true"><i></i></div>
+        <div id="boot-msg" role="status">正在打开游戏…</div>
+        <div id="boot-detail" role="status" hidden></div>
+        <div id="boot-actions" hidden>
+          <button type="button" id="boot-retry"></button>
+          <button type="button" id="boot-alternate" hidden></button>
+        </div>
       </div>
     </div>
     <noscript>Rotor Trails needs JavaScript. / Rotor Trails 需要启用 JavaScript。</noscript>
-    <script>
+    <script id="boot-ui">
       // 游戏脚本下载之前就把语言定下来，加载画面的字跟着换。规则和 src/i18n/index.ts 的 pickLang 一样：
       // 网址里的 ?lang= → 设置里选定的 → 浏览器的语言列表（别的语言用英文）。游戏启动时直接用这里的结果（window.__bootLang）。
       (function () {
@@ -123,22 +146,28 @@
         document.documentElement.lang = l === 'zh' ? 'zh-CN' : l;
         var T = {
           zh: {
-            load: '正在加载游戏（首次约 2 MB，之后会使用浏览器缓存）…',
+            entry: '正在打开游戏…', language: '正在加载语言…', game: '正在加载游戏程序和样式…',
+            physics: '正在初始化物理引擎…', graphics: '正在启动图形设备…', scene: '正在准备场景…',
             old: '当前浏览器版本过旧，无法运行本游戏。请使用最新版 Chrome / Edge / Firefox / Safari。',
             file: '请通过网页服务器访问（例如 npm run preview），浏览器不允许从本地文件直接加载游戏模块。',
-            slow: '加载时间较长，请检查网络后刷新页面。',
+            slow: '这一步用时较长，可以继续等待或重新打开。', failed: '这一步未能完成。',
+            retry: '重新打开', webgl: '改用 WebGL2 打开', chinese: '用中文打开',
           },
           en: {
-            load: 'Loading the game (about 2 MB the first time, cached after that)…',
+            entry: 'Opening the game…', language: 'Loading language…', game: 'Loading the game code and styles…',
+            physics: 'Starting the physics engine…', graphics: 'Starting the graphics device…', scene: 'Preparing the scene…',
             old: 'This browser is too old to run the game. Please use the latest Chrome, Edge, Firefox or Safari.',
             file: 'Please open the game through a web server (for example npm run preview). Browsers do not load game modules straight from a local file.',
-            slow: 'This is taking a while. Check your connection and refresh the page.',
+            slow: 'This step is taking a while. Keep waiting or reopen the game.', failed: 'This step could not finish.',
+            retry: 'Reopen', webgl: 'Open with WebGL2', chinese: 'Open in Chinese',
           },
           ja: {
-            load: 'ゲームを読み込み中（初回は約 2 MB、次回からはブラウザのキャッシュを使います）…',
+            entry: 'ゲームを開いています…', language: '言語を読み込んでいます…', game: 'ゲームプログラムとスタイルを読み込んでいます…',
+            physics: '物理エンジンを起動しています…', graphics: 'グラフィックスを初期化しています…', scene: 'シーンを準備しています…',
             old: 'このブラウザは古いため、ゲームを実行できません。最新の Chrome / Edge / Firefox / Safari をお使いください。',
             file: 'ウェブサーバー経由で開いてください（例：npm run preview）。ブラウザはローカルファイルからゲームのモジュールを直接読み込めません。',
-            slow: '読み込みに時間がかかっています。ネットワークを確認して、ページを更新してください。',
+            slow: 'この段階に時間がかかっています。そのまま待つか、開き直してください。', failed: 'この段階で起動できませんでした。',
+            retry: '開き直す', webgl: 'WebGL2 で開く', chinese: '中国語で開く',
           },
         }[l];
         window.__bootText = T;
@@ -147,20 +176,72 @@
           document.title = 'Rotor Trails';
           document.getElementById('boot-title').textContent = 'ROTOR TRAILS';
         }
-        document.getElementById('boot-msg').textContent = T.load;
+        // No game modules or external styles are needed for these controls.
+        var splash = document.getElementById('boot-splash');
+        var msg = document.getElementById('boot-msg');
+        var detail = document.getElementById('boot-detail');
+        var actions = document.getElementById('boot-actions');
+        var retry = document.getElementById('boot-retry');
+        var alternate = document.getElementById('boot-alternate');
+        var timer, stage, active = true, terminal = false;
+        retry.textContent = T.retry;
+        retry.onclick = function () { location.reload(); };
+        function showHelp(note, allowRetry) {
+          detail.textContent = note;
+          detail.hidden = false;
+          actions.hidden = !allowRetry;
+          var webgl = stage === 'graphics' && !/(?:[?&])backend=webgl(?:&|$)/.test(location.search);
+          var chinese = stage === 'language' && l !== 'zh';
+          alternate.hidden = !(webgl || chinese);
+          alternate.textContent = webgl ? T.webgl : T.chinese;
+          alternate.onclick = function () {
+            var url = new URL(location.href);
+            url.searchParams.set(webgl ? 'backend' : 'lang', webgl ? 'webgl' : 'zh');
+            location.assign(url.href);
+          };
+        }
+        function setStage(next) {
+          if (terminal || !active) return;
+          clearTimeout(timer);
+          stage = next;
+          msg.textContent = T[stage];
+          detail.hidden = actions.hidden = true;
+          timer = setTimeout(function () { showHelp(T.slow, true); }, 25000);
+        }
+        function fail(reason, canRetry) {
+          if (terminal) return;
+          terminal = true;
+          clearTimeout(timer);
+          if (!active) {
+            document.getElementById('app').appendChild(splash);
+            stage = 'scene';
+            msg.textContent = T.scene;
+          }
+          splash.querySelector('.bar').hidden = true;
+          showHelp(reason || T.failed, canRetry !== false);
+        }
+        function handoff() {
+          active = false;
+          clearTimeout(timer);
+          splash.remove();
+        }
+        window.__rotorBoot = { stage: setStage, fail: fail, handoff: handoff };
+        if (window.__watchRotorEntry) window.removeEventListener('error', window.__watchRotorEntry, true);
+        // A failed entry (or its static dependency) cannot report its own failure.
+        window.addEventListener('error', function (e) {
+          if (!active || stage !== 'entry') return;
+          var t = e.target;
+          var entry = document.querySelector('script[type="module"][src]');
+          if ((t && t.tagName === 'SCRIPT' && t.type === 'module') ||
+              (entry && e.filename === entry.src && t === window)) fail(T.failed);
+        }, true);
+        setStage('entry');
+        if (location.protocol === 'file:') fail(T.file, false);
+        else if (window.__rotorEntryFailed) fail(T.failed);
       })();
     </script>
     <script nomodule>
-      document.getElementById('boot-msg').textContent = window.__bootText.old;
-    </script>
-    <script>
-      // 加载过慢或脚本加载失败（例如直接双击打开 index.html）时给出提示，而不是一直黑屏
-      setTimeout(function () {
-        var m = document.getElementById('boot-msg');
-        if (m && document.getElementById('boot-splash')) {
-          m.textContent = location.protocol === 'file:' ? window.__bootText.file : window.__bootText.slow;
-        }
-      }, 25000);
+      window.__rotorBoot.fail(window.__bootText.old, false);
     </script>
     <script type="module" src="/src/main.ts"></script>
   </body>

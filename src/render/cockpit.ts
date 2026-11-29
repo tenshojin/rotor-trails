@@ -8,6 +8,7 @@ import { FOG } from './atmosphere';
 import { frameCopy } from './mirror';
 import { VFOG } from './volumetricFog';
 import { loadGltf } from './gltf';
+import { loadAircraftTexture } from './aircraftTexture';
 import { STD_KEYS } from './modelLib';
 import { mergeShadowCasters } from './shadowProxy';
 import { drawAnnunciator, drawAttitude, drawEfb, drawGps, drawHobbs, drawOff, drawRadio, drawTrack, drawVemdBottom, drawVemdTop, drawXpdr, NEEDLE, type InstrumentData } from './instruments';
@@ -179,7 +180,8 @@ export class Cockpit {
   private wipeT = 0;
   private lastGlassT = 0;
   /** 模型加载完成（失败也会 resolve，loaded 为 false） */
-  readonly ready: Promise<void>;
+  get ready(): Promise<void> { return this.startLoading(); }
+  private loadJob?: Promise<void>;
   loaded = false;
   private detailShown = true;
   mapRange = 2000;
@@ -216,8 +218,12 @@ export class Cockpit {
   private paint: THREE.MeshStandardNodeMaterial | null = null;
   private usesLivery = false;
 
-  constructor() {
-    this.ready = this.load().catch((e) => {
+  constructor({ deferAssets = false }: { deferAssets?: boolean } = {}) {
+    if (!deferAssets) void this.startLoading();
+  }
+
+  startLoading(): Promise<void> {
+    return this.loadJob ??= this.disposed ? Promise.resolve() : this.load().catch((e) => {
       this.dispose();
       console.warn('驾驶舱模型加载失败：', e);
     });
@@ -227,11 +233,11 @@ export class Cockpit {
     this.usesLivery = true;
     const [modelResult, aoResult, giResult, liveryResult] = await Promise.allSettled([
       loadGltf(MODEL_URL),
-      new THREE.TextureLoader().loadAsync(new URL(AO_URL, document.baseURI).href).catch((error) => {
+      loadAircraftTexture(AO_URL).catch((error) => {
         console.warn('驾驶舱 AO 贴图加载失败，使用未烘焙遮蔽的材质：', error);
         return null;
       }),
-      new THREE.TextureLoader().loadAsync(new URL(GI_URL, document.baseURI).href).catch(() => null),
+      loadAircraftTexture(GI_URL).catch(() => null),
       acquireLivery(),
     ]);
     const ao = aoResult.status === 'fulfilled' ? aoResult.value : null;
@@ -239,6 +245,7 @@ export class Cockpit {
     this.livery = liveryResult.status === 'fulfilled' ? liveryResult.value : null;
     if (modelResult.status === 'rejected') {
       if (ao) disposeTextures([ao]);
+      if (gi) disposeTextures([gi]);
       throw modelResult.reason;
     }
     const gltf = modelResult.value;

@@ -8,6 +8,8 @@ vi.mock('../src/render/worldView', () => ({ WorldView: class {
   rig = { mode: 'cockpit', setMode: vi.fn() };
   setTimeOfDay = vi.fn();
   prefetch = vi.fn();
+  unload = vi.fn();
+  gpuInfo = () => ({ backend: 'WebGPU', name: 'test' });
   render = vi.fn();
   drawInstruments = vi.fn();
   resize = vi.fn();
@@ -34,6 +36,7 @@ vi.mock('../src/ui/menus', () => ({ UI: class {
   hasModal = false;
   main = vi.fn();
   loading = vi.fn();
+  loadingFailure = vi.fn();
   pause = vi.fn();
   clear = vi.fn();
   clickToStart = vi.fn();
@@ -62,6 +65,7 @@ import { generateWorld } from '../src/world/worldgen';
 
 class Element extends EventTarget {
   className = '';
+  style = {};
   classList = { add: vi.fn(), remove: vi.fn(), toggle: vi.fn() };
   appendChild = vi.fn();
   remove = vi.fn();
@@ -454,10 +458,112 @@ describe('运行与加载恢复', () => {
     expect(app.session).toBeNull();
     expect(app.world).toBeNull();
     expect(app.ui.main).toHaveBeenCalledOnce();
+    expect(app.ui.loadingFailure).toHaveBeenCalledOnce();
+    expect(vi.mocked(app.ui.main).mock.lastCall?.[0].warning).toContain('生成地形');
     vi.mocked(generateWorld).mockRejectedValueOnce(new Error('offline'));
     await app.startRun(cfg);
     expect(generateWorld).toHaveBeenCalledTimes(2);
     expect(app.state).toBe('menu');
+  });
+
+  it('WebGL2 首次打开菜单不生成隐藏的训练场；只有选择飞行时才进入场景加载', async () => {
+    vi.stubGlobal('location', { search: '' });
+    (app.view as any).gpuInfo = () => ({ name: 'test', backend: 'WebGL2' });
+    vi.mocked(generateWorld).mockClear();
+    await app.start();
+    expect(app.state).toBe('menu');
+    expect(app.ui.main).toHaveBeenCalledOnce();
+    expect(generateWorld).not.toHaveBeenCalled();
+    expect(app.view.load).not.toHaveBeenCalled();
+    expect(app.view.parallelCompile).not.toHaveBeenCalled();
+    expect((app as any).menuStill).toBe(true);
+  });
+
+  it('桌面动态菜单背景失联后自动改为静态主页，仍能选择地图', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('location', { search: '' });
+    vi.spyOn(app as any, 'preferStillMenu').mockReturnValue(false);
+    vi.mocked(generateWorld).mockImplementationOnce((_m, _mesh, _step, opts) =>
+      new Promise((_r, reject) => opts!.signal!.addEventListener('abort', () => reject(new Error('cancelled')))));
+    const pending = app.start();
+    await vi.advanceTimersByTimeAsync(30000);
+    await pending;
+    expect(app.state).toBe('menu');
+    expect(app.ui.main).toHaveBeenCalledOnce();
+    expect(app.view.load).not.toHaveBeenCalled();
+    expect(app.ui.loadingFailure).not.toHaveBeenCalled();
+    expect((app as any).menuStill).toBe(true);
+  });
+
+  it('程序地图的模型没有回音时可重试；连续有场景进展不会误判超时', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(generateWorld).mockResolvedValueOnce({ map: TRAINING } as never);
+    vi.mocked(app.view.load).mockImplementationOnce((_w, _p, _assets, signal) =>
+      new Promise((_r, reject) => signal!.addEventListener('abort', () => reject(new Error('cancelled')))));
+    const pending = app.startRun({ map: TRAINING, weather: 'clear', assist: 'novice', tutorial: true });
+    await vi.advanceTimersByTimeAsync(170000);
+    const stage = vi.mocked(app.view.load).mock.lastCall![1]!;
+    stage(0.92, '加载直升机模型');
+    await vi.advanceTimersByTimeAsync(179999);
+    expect(app.state).toBe('loading');
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(app.state).toBe('menu');
+    expect(vi.mocked(app.ui.main).mock.lastCall![0].warning).toContain('加载直升机模型');
+    expect(app.ui.loadingFailure).toHaveBeenCalledOnce();
+  });
+
+  it('取消地图后抑制迟到的进度和场景，并能开始另一张图', async () => {
+    let finish!: (v: never) => void;
+    vi.mocked(generateWorld).mockReset().mockReturnValueOnce(new Promise(r => { finish = r; }));
+    const cfg = { map: TRAINING, weather: 'clear', assist: 'novice' as const, tutorial: false };
+    const pending = app.startRun(cfg);
+    const stale = vi.mocked(generateWorld).mock.calls[0][2]!;
+    const signal = vi.mocked(generateWorld).mock.calls[0][3]!.signal!;
+    const cancel = vi.mocked(app.ui.loading).mock.lastCall?.[3];
+    expect(cancel).toEqual(expect.any(Function));
+    // The same cancel path is reachable from the loading button and Esc / P.
+    (app as any).onEdge('pause');
+    expect(signal.aborted).toBe(true);
+    finish({ map: TRAINING } as never);
+    await pending;
+    expect(app.state).toBe('menu');
+    expect(app.view.load).not.toHaveBeenCalled();
+    expect(app.ui.loadingFailure).not.toHaveBeenCalled();
+    const calls = vi.mocked(app.ui.loading).mock.calls.length;
+    stale(0.8, 'late progress');
+    expect(app.ui.loading).toHaveBeenCalledTimes(calls);
+
+    let stop!: (v: never) => void;
+    vi.mocked(generateWorld).mockReturnValueOnce(new Promise(r => { stop = r; }));
+    const second = app.startRun({ ...cfg, map: getMap('japan') });
+    cancel?.(); // a stale DOM callback cannot cancel the newer map
+    expect(vi.mocked(generateWorld).mock.lastCall![3]!.signal!.aborted).toBe(false);
+    (app as any).cancelRun();
+    stop({ map: getMap('japan') } as never);
+    await second;
+  });
+
+  it('初始化物理超时保留读档的重试参数，迟到的物理世界只释放一次', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    app.world = { map: TRAINING } as never;
+    let finish!: (v: GameSession) => void;
+    vi.spyOn(GameSession, 'create').mockReturnValueOnce(new Promise(r => { finish = r; }));
+    const cfg = { map: TRAINING, weather: 'clear', assist: 'novice' as const, tutorial: false, resume: { savedAt: 123 } as never };
+    const pending = app.startRun(cfg);
+    await vi.advanceTimersByTimeAsync(60000);
+    await pending;
+    expect(app.state).toBe('menu');
+    expect(vi.mocked(app.ui.main).mock.lastCall![0].warning).toContain('初始化物理');
+    const late = { dispose: vi.fn() } as unknown as GameSession;
+    finish(late);
+    await Promise.resolve();
+    expect(late.dispose).toHaveBeenCalledOnce();
+    const retry = vi.spyOn(app, 'startRun').mockResolvedValue(undefined);
+    vi.mocked(app.ui.main).mock.lastCall![1].retryLow?.();
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({ resume: { savedAt: 123 } }), true);
   });
 
   it('销毁停止帧循环和全局事件，且每项资源只释放一次', () => {
@@ -569,6 +675,28 @@ describe('运行与加载恢复', () => {
     expect(app.view.setWarm).toHaveBeenLastCalledWith(false);
   });
 
+  it('场景准备期间首次绘制报错：停止旧绘制并允许同图重试，不销毁整个游戏', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(app as any, 'loadRun').mockImplementation(async (...args: unknown[]) => {
+      const signal = args[1] as AbortSignal;
+      app.state = 'ready';
+      (app as any).showLoading('提交首批画面', 0.99, TRAINING);
+      await new Promise<void>((_ok, fail) => signal.addEventListener('abort', () => fail(new Error('cancelled')), { once: true }));
+    });
+    const pending = app.startRun({ map: TRAINING, weather: 'clear', assist: 'standard', tutorial: true });
+    const tick = vi.spyOn(app as any, 'tick').mockImplementation(() => { throw new Error('render pipeline unavailable'); });
+    (app as any).frame(0);
+    (app as any).frame(1);
+    await pending;
+    expect(tick).toHaveBeenCalledOnce();
+    expect(app.state).toBe('menu');
+    expect(app.ui.loadingFailure).toHaveBeenCalledWith(expect.any(String), 'render pipeline unavailable');
+    expect(app.view.unload).toHaveBeenCalledOnce();
+    expect(app.view.dispose).not.toHaveBeenCalled();
+    expect(vi.mocked(app.ui.main).mock.lastCall?.[1].retry).toEqual(expect.any(Function));
+  });
+
   it('后台浏览器暂停动画不会误报预热卡死，销毁仍会停止等待', async () => {
     vi.useFakeTimers();
     Object.assign(document, { hidden: true });
@@ -623,7 +751,7 @@ describe('运行与加载恢复', () => {
     app.state = 'ready';
     let pending = (app as any).warmUp();
     await vi.advanceTimersByTimeAsync(4000);
-    expect(ui.loading).not.toHaveBeenCalled();
+    expect(ui.loading.mock.calls.some(([label]: [string]) => label.includes('提交首批画面'))).toBe(true);
     await vi.advanceTimersByTimeAsync(2500);
     expect(ui.loading).toHaveBeenLastCalledWith(expect.stringMatching(/：6 秒$/), 0.99, undefined);
     expect(ui.loadingNote).not.toHaveBeenCalled();

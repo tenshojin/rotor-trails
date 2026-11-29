@@ -11,11 +11,12 @@ import { copyBody, GameSession, newBody, STEP, type GameEvent } from '../sim/ses
 import type { BodyState } from '../sim/flight';
 import { ScenicCruise, vistasOf } from '../sim/cruise';
 import { FixedStepper } from '../core/stepper';
+import { FramePacer, flightFrameLimit } from './framePacing';
 import { WorldView } from '../render/worldView';
 import { DEFAULT_PITCH } from '../render/cameraRig';
 import type { InstrumentData } from '../render/instruments';
 import { Hud } from '../ui/hud';
-import { downloadRealFiles } from '../world/realData';
+import { RealAssetLoad } from '../world/realData';
 import { UI } from '../ui/menus';
 import { generateWorld, type WorldData } from '../world/worldgen';
 import { cloudNoiseOffThread, shapeOffThread } from '../world/genWorker';
@@ -41,7 +42,7 @@ import { medalRows, newMedals, type MedalWorld } from './medals';
 import { LESSONS, Tutorial, type TutorialCtx } from './tutorial';
 import { SIM_LESSONS } from './simTutorial';
 import { isTimeOfDay, type TimeOfDay } from '../render/timeOfDay';
-import { waitForOperation } from './pending';
+import { waitForOperation, watchLoadIdle } from './pending';
 import { InstrumentLists } from './instrumentLists';
 import { nextView } from './views';
 import { currentLang, tr } from '../i18n';
@@ -184,7 +185,7 @@ export class App {
   private completeTimer = -1;
   private lastBlocked = -10;
   private readonly lifetime = new AbortController();
-  private readonly loadingLifetime = new AbortController();
+  private loadingLifetime = new AbortController();
   private disposed = false;
   /** 显卡连接断了：刷新以前一直停着（看不见画面的时候飞机不能接着飞） */
   private gpuInterrupted = false;
@@ -205,6 +206,10 @@ export class App {
   private readonly instrumentLists = new InstrumentLists();
   private loadingRun = false;
   private loadWarning: string | null = null;
+  private retryRun: RunConfig | null = null;
+  private loadStage = '';
+  private cancelRun: (() => void) | undefined;
+  private loadFault: unknown;
   /** 休闲模式的自动巡航 */
   private cruise: ScenicCruise | null = null;
   private touch: TouchControls | null = null;
@@ -251,6 +256,9 @@ export class App {
   /** 上次提示“任务里只用座舱视角”的时间（连按不叠一串提示） */
   private viewLockToastT = -1e9;
   private frames = 0;
+  private readonly presentation = new FramePacer();
+  private readonly touchDisplay = touchOnly();
+  private pendingVisualDt = 0;
   private fpsT = 0;
   private lowFps = 0;
   /** 这一串低帧率的秒里帧率加起来（算平均，看要降几档） */
@@ -329,7 +337,7 @@ export class App {
         this.ignoredPad = name;
         if (this.state === 'playing') this.tellIgnoredPad();
       };
-      if (touchOnly()) this.setupTouch(rollback);
+      if (this.touchDisplay) this.setupTouch(rollback);
       this.input.onLockChange = (locked) => {
         if (!locked && this.state === 'playing' && !this.input.lockFailed && !this.input.touchActive) this.pause();
       };
@@ -369,6 +377,8 @@ export class App {
         else {
           this.last = performance.now();
           this.frames = this.fpsT = this.frameMax = 0;
+          this.presentation.reset();
+          this.pendingVisualDt = 0;
           this.lowFps = this.lowFpsSum = 0;
           if (!this.gpuInterrupted && this.state !== 'playing') this.audio.resume();
         }
@@ -438,11 +448,14 @@ export class App {
   }
 
   private showLoading(label: string, progress: number, map?: MapDef): void {
-    if (!this.disposed && !this.gpuInterrupted) this.ui.loading(label, progress, map);
+    if (this.disposed || this.gpuInterrupted || (this.cancelRun && this.loadingLifetime.signal.aborted)) return;
+    this.loadStage = label;
+    if (this.cancelRun) this.ui.loading(label, progress, map, this.cancelRun);
+    else this.ui.loading(label, progress, map);
   }
 
-  private assertActive(): void {
-    if (this.disposed || this.gpuInterrupted) throw new Error('游戏实例已停止');
+  private assertActive(signal?: AbortSignal): void {
+    if (this.disposed || this.gpuInterrupted || signal?.aborted) throw new Error('游戏实例已停止');
   }
 
   private finishOperation(): void {
@@ -510,6 +523,7 @@ export class App {
     this.state = 'disposed';
     this.flushSettingsSave();
     this.lifetime.abort();
+    this.loadingLifetime.abort();
     if (this.frameId !== null) cancelAnimationFrame(this.frameId);
     if (this.earlyId !== null) cancelAnimationFrame(this.earlyId);
     clearTimeout(this.blurTimer);
@@ -550,6 +564,7 @@ export class App {
     // 先初始化 GPU（WebGPU，不可用时自动退回 WebGL2），再按显卡选默认画质
     await this.view.init();
     this.assertActive();
+    window.__rotorBoot?.handoff();
     this.gpu = this.view.gpuInfo().name;
     if (this.save.fresh || this.save.requalify || this.settings.autoQuality) {
       // （手机的显卡名字看不出好坏，先从低档开始；WebGL2 低一档，见 defaultQuality）
@@ -561,24 +576,43 @@ export class App {
     }
     const params = new URLSearchParams(location.search);
     const auto = [...MAPS, ...PLAYABLE_REAL_MAPS].find((m) => m.id === params.get('map'));
-    if (!auto) {
+    if (!auto && !this.preferStillMenu()) {
       // 菜单背景：训练场的黄昏
       this.view.setTimeOfDay('dusk');
       const home = getMap('training');
+      const owner = this.loadingLifetime;
+      const skip = (): void => { if (this.loadingLifetime === owner) owner.abort(); };
+      this.cancelRun = skip;
+      const idle = watchLoadIdle(30000, skip);
       this.showLoading(tr('生成地形'), 0.1, home);
       // 声音引擎第一次建要占主线程几百毫秒（Windows 上光打开声卡就两三百毫秒）。等到主菜单第一下点击（按键音）才建，
       // 那一下就要愣住；趁现在地形在后台线程里算、主线程闲着先建好。没有点击过的页面里建出来是暂停的，第一次点击时恢复
       setTimeout(() => {
         if (!this.disposed && !this.gpuInterrupted) this.audio.init();
       }, 40);
-      const w = await generateWorld(home, true, (p, l) => this.showLoading(l, p * 0.9, home), { offThread: shapeOffThread });
-      this.assertActive();
-      await this.view.load(w, (p, l) => this.showLoading(l, p, home));
-      this.assertActive();
-      this.world = w;
-      const pad = w.pads.get(w.map.spawn.padId)!;
-      this.view.heli.root.position.set(pad.pos[0], pad.pos[1] + 1.32, pad.pos[2]);
-      this.view.heli.root.quaternion.identity();
+      const stage = (p: number, label: string): void => {
+        if (owner.signal.aborted) return;
+        idle.progress();
+        this.showLoading(label, p, home);
+      };
+      try {
+        const w = await generateWorld(home, true, stage, { offThread: shapeOffThread, signal: owner.signal });
+        this.assertActive(owner.signal);
+        await this.view.load(w, stage, undefined, owner.signal);
+        this.assertActive(owner.signal);
+        this.world = w;
+        const pad = w.pads.get(w.map.spawn.padId)!;
+        this.view.heli.root.position.set(pad.pos[0], pad.pos[1] + 1.32, pad.pos[2]);
+        this.view.heli.root.quaternion.identity();
+      } catch (error) {
+        this.assertActive();
+        if (!owner.signal.aborted) console.warn('主菜单背景未载入，使用静态画面', error);
+        this.world = null;
+        this.view.unload();
+      } finally {
+        idle.stop();
+        this.cancelRun = undefined;
+      }
     }
     this.last = performance.now();
     // 排在主循环前面：WebGL2 上在这一帧开始画之前交出读回结果（见 render/glReadback.ts）
@@ -593,7 +627,7 @@ export class App {
       if (params.get('autostart') === '1') this.beginFlight();
     } else {
       this.mainMenu();
-      void this.warmMenu();
+      if (!this.menuStill) void this.warmMenu();
     }
   }
 
@@ -637,6 +671,9 @@ export class App {
 
   mainMenu(): void {
     this.state = 'menu';
+    // Do not immediately render the failed scene again, or build an entire
+    // training island just to show a menu covered by a photograph.
+    if (!this.world || this.preferStillMenu()) this.showStillMenu();
     this.refreshControlHint();
     this.hud.show(false);
     this.tutBox.classList.add('hidden');
@@ -658,6 +695,8 @@ export class App {
       { warning: [this.loadWarning, gpuWarning(this.gpu), this.save.warning].filter(Boolean).join('<br>') || null, tutorialDone: d.tutorialDone, newcomer, lang: currentLang(), cont },
       {
         cont: () => last && this.loadFlight(last.save),
+        retry: this.retryRun ? () => this.retryLoading(false) : undefined,
+        retryLow: this.retryRun && (this.settings.quality !== 'low' || this.settings.rayTracing) ? () => this.retryLoading(true) : undefined,
         lang: (l) => this.applySettings({ ...this.settings, lang: l }),
         play: () => this.mapSelect(),
         free: () => this.freeSelect(),
@@ -1028,38 +1067,68 @@ export class App {
     } else this.hud.toast(tr('手柄断开了'), 'info', 2200);
   }
 
-  async startRun(cfg: RunConfig): Promise<void> {
+  private retryLoading(low: boolean): void {
+    if (this.state === 'menu' && this.retryRun) void this.startRun(this.retryRun, low);
+  }
+
+  async startRun(cfg: RunConfig, low = false): Promise<void> {
     if (this.disposed || this.gpuInterrupted || this.loadingRun) return;
     this.menuWarm?.cancel();
     this.menuWarm = null;
     this.pendingOperations++;
     this.loadingRun = true;
     this.loadWarning = null;
+    this.retryRun = null;
+    this.loadFault = null;
+    this.loadStage = tr('生成地形');
+    const owner = this.loadingLifetime = new AbortController();
+    this.cancelRun = () => {
+      if (!this.loadingRun || owner !== this.loadingLifetime || owner.signal.aborted) return;
+      owner.abort();
+      this.ui.loading(tr('正在取消加载'), 0, cfg.map);
+    };
     this.failTimer = this.completeTimer = -1;
     this.input.active = false;
     this.input.clear();
     this.input.cancelCapture();
     this.input.exitLock();
     try {
-      await this.loadRun(cfg);
+      if (low) {
+        this.state = 'loading'; // The new run will warm its own materials.
+        this.applySettings({ ...this.settings, quality: 'low', rayTracing: false });
+      }
+      // Keep cfg (including the save slot) intact for a retry; the running session
+      // strips the one-shot resume field from its private copy.
+      await this.loadRun({ ...cfg }, owner.signal);
     } catch (error) {
       if (this.disposed || this.gpuInterrupted) return;
-      console.error('关卡加载失败', error);
+      if (!owner.signal.aborted || this.loadFault) {
+        console.error('关卡加载失败', this.loadStage, this.loadFault || error);
+        this.retryRun = cfg;
+        const cause = this.loadFault || error;
+        this.ui.loadingFailure?.(this.envLine(), cause instanceof Error ? cause.message : undefined);
+        // main() also accepts formatted notices; never pass unescaped error or resource text.
+        const stage = this.loadStage.replace(/[&<>]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
+        this.loadWarning = tr`上次加载停在「${stage}」。已保存的进度不受影响。`;
+      }
+      owner.abort();
       this.session?.dispose();
       this.session = null;
+      this.run = null;
       this.tutorial = null;
       // A partly loaded scene must be rebuilt on retry, even on the same map.
       this.world = null;
+      this.view.unload();
       this.audio.setAmbience({});
-      this.loadWarning = tr('关卡未能加载完成。请稍后重新选择任务；也可以在设置中降低画质后重试。已保存的进度不受影响。');
       this.mainMenu();
     } finally {
+      this.cancelRun = undefined;
       this.loadingRun = false;
       this.finishOperation();
     }
   }
 
-  private async loadRun(cfg: RunConfig): Promise<void> {
+  private async loadRun(cfg: RunConfig, signal: AbortSignal): Promise<void> {
     // 读档只用一次：之后“从关卡起点重新开始”用的也是这个 cfg，要真的从头开始
     const resume = cfg.resume;
     cfg.resume = undefined;
@@ -1070,7 +1139,7 @@ export class App {
     if (cfg.credits) this.audio.init();
     else
       setTimeout(() => {
-        if (!this.disposed && !this.gpuInterrupted) this.audio.init();
+        if (!signal.aborted && !this.disposed && !this.gpuInterrupted) this.audio.init();
       }, 40);
     this.state = 'loading';
     this.refreshControlHint();
@@ -1082,30 +1151,65 @@ export class App {
     this.view.setTimeOfDay(cfg.time ?? 'day');
     if (!this.world || this.world.map.id !== cfg.map.id) {
       this.showLoading(tr('生成地形'), 0.02, cfg.map);
-      this.view.prefetch(cfg.map);
-      // 真实地形的数据大：下载占进度条的前一半
-      const dl = cfg.map.real ? 0.5 : 0;
-      if (cfg.map.real) {
-        await downloadRealFiles(cfg.map.real, (done, total) => this.showLoading(tr`下载地形数据 ${Math.round(done / 1e6)} / ${Math.round(total / 1e6)} MB`, (done / Math.max(1, total)) * dl, cfg.map), this.loadingLifetime.signal);
-        this.assertActive();
+      if (this.world) {
+        // The loading artwork covers the canvas. Release the outgoing map now:
+        // building new CPU grids while old real terrain still owns GPU textures
+        // and buffers creates a particularly expensive peak on tablets.
+        this.world = null;
+        this.view.unload();
       }
-      const stage = (p: number, l: string): void => this.showLoading(l, dl + p * (1 - dl), cfg.map);
-      // 地形成形（几秒的纯计算）在后台线程里做，这段时间加载界面照常刷新
-      const w = await generateWorld(cfg.map, true, stage, { offThread: shapeOffThread });
-      this.assertActive();
-      await this.view.load(w, stage);
-      this.assertActive();
-      this.world = w;
+      const idle = watchLoadIdle(180000, () => {
+        if (signal.aborted) return;
+        this.loadFault = new Error('No asset or scene progress for 180 seconds');
+        this.loadingLifetime.abort();
+      });
+      try {
+        this.view.prefetch(cfg.map);
+        let lastBytes = -Infinity;
+        const assets = cfg.map.real ? new RealAssetLoad(this.view.realVisuals(cfg.map.real), signal, (done, total, item) => {
+          const now = performance.now();
+          if (signal.aborted || (now - lastBytes < 250 && done < total)) return;
+          idle.progress();
+          lastBytes = now;
+          this.ui.loadingNote?.(item.attempt > 1
+            ? tr`重试下载 ${item.file}（第 ${item.attempt} 次）：${Math.round(done / 1e6)} / ${Math.round(total / 1e6)} MB`
+            : tr`下载地形数据 ${Math.round(done / 1e6)} / ${Math.round(total / 1e6)} MB`);
+        }) : undefined;
+        const stage = (p: number, l: string): void => {
+          if (signal.aborted) return;
+          idle.progress();
+          this.showLoading(l, Math.min(p, 0.97), cfg.map);
+        };
+        // 地形成形（几秒的纯计算）在后台线程里做，这段时间加载界面照常刷新
+        const w = await generateWorld(cfg.map, true, stage, { offThread: shapeOffThread, realAssets: assets, signal });
+        this.assertActive(signal);
+        await this.view.load(w, stage, assets, signal);
+        this.assertActive(signal);
+        this.world = w;
+      } finally { idle.stop(); }
     }
+    if (cfg.map.real) this.ui.loadingNote?.('');
     this.showLoading(tr('初始化物理'), 0.98, cfg.map);
     // 人物模型先全部撤下（2026-11-08 用户：“还是把人物相关建模先全部去掉吧，这个我之后再想办法”）：
     // 不加载飞行员。超仿真里点控件就直接生效（useControl 在没有飞行员时不等手伸过去）
     this.eyeDof = cfg.assist === 'sim' && !cfg.tutorial;
     this.view.setDof?.(this.eyeDof);
-    const session = await GameSession.create(this.world, cfg.weather, cfg.assist, cfg.free === true);
-    if (this.disposed || this.gpuInterrupted) {
-      session.dispose();
-      return;
+    const physics = GameSession.create(this.world, cfg.weather, cfg.assist, cfg.free === true);
+    const startedPhysics = performance.now();
+    const clock = setInterval(() => {
+      if (!signal.aborted && !document.hidden) this.showLoading(tr`${tr('初始化物理')} · ${Math.floor((performance.now() - startedPhysics) / 1000)} 秒`, 0.98, cfg.map);
+    }, 1000);
+    let session: GameSession;
+    try {
+      session = await waitForOperation(physics, signal, 60000, tr('初始化物理'));
+      this.assertActive(signal);
+    } catch (error) {
+      // Rapier may still be initializing when the player cancels. The old
+      // create() owns its late world; never assign it to a newer attempt.
+      void physics.then(late => late.dispose(), () => {});
+      throw error;
+    } finally {
+      clearInterval(clock);
     }
     this.session = session;
     // 先推进一个物理步（停在坪上，无副作用），让 HUD 在“点击开始”画面里就显示真实的密度、航点等数值
@@ -1141,9 +1245,8 @@ export class App {
     this.autoStart = false;
     this.presses.clear();
     this.state = 'ready';
-    this.showLoading(tr('编译着色器（第一次进入会慢一些）'), 0.99, cfg.map);
-    await this.warmUp();
-    this.assertActive();
+    await this.warmUp(signal);
+    this.assertActive(signal);
     this.hud.show(true);
     this.applySim(cfg.assist === 'sim');
     const k = (a: keyof Settings['bindings']) => keyName(this.settings.bindings[a][0]);
@@ -1174,37 +1277,43 @@ export class App {
    * 主菜单第一次画实时场景要编译一批着色器（十几秒）。菜单这时已经能用，背后先放一张实拍画面，
    * 着色器并行编译，好了再淡入实时画面。玩家中途开始飞行时取消，交给 warmUp。
    */
+  private preferStillMenu(): boolean {
+    return !!this.touch || this.settings.quality === 'low' || this.view.gpuInfo().backend === 'WebGL2';
+  }
+
+  private showStillMenu(): void {
+    if (this.menuStill) return;
+    this.menuWarm?.cancel();
+    const still = document.createElement('div');
+    still.className = 'menu-art';
+    still.style.backgroundImage = "url('ui/map_training_bg.webp')";
+    this.canvas.parentElement?.insertBefore(still, this.canvas.nextSibling);
+    this.menuStill = true;
+    this.menuWarm = { cancel: () => { this.menuStill = false; still.remove(); } };
+  }
+
   private async warmMenu(): Promise<void> {
     const v = this.view;
-    if (v.gpuInfo().backend === 'WebGL2') {
-      // WebGL2：着色器只能同步编译，主菜单背景的第一帧要把一百来个着色器一口气编完，整个页面卡死半分钟，菜单都显示不出来。
-      // 第一次的主菜单不画实时背景，一直放实拍画面；进地图时在加载界面里分批编译（WorldView.budgetCompile）
-      const still = document.createElement('div');
-      still.className = 'menu-art';
-      still.style.backgroundImage = "url('ui/map_training_bg.webp')";
-      this.canvas?.parentElement?.insertBefore(still, this.canvas.nextSibling);
-      this.menuStill = true;
-      this.menuWarm = { cancel: () => { this.menuStill = false; still.remove(); } };
-      return;
-    }
     const compiled = v.parallelCompile();
     if (!compiled) return;
     const art = document.createElement('div');
     art.className = 'menu-art';
     art.style.backgroundImage = "url('ui/map_training_bg.webp')";
     this.canvas?.parentElement?.insertBefore(art, this.canvas.nextSibling);
-    this.menuWarm = { cancel: () => { compiled.cancel(); art.remove(); } };
+    const warm = this.menuWarm = { cancel: () => { compiled.cancel(); art.remove(); } };
     try {
       const target = v.frames + 4;
       const t0 = performance.now();
-      while (v.frames < target && this.menuWarm && performance.now() - t0 < 30000) await new Promise((r) => setTimeout(r, 30));
-      if (this.menuWarm) await compiled();
+      while (v.frames < target && this.menuWarm === warm && performance.now() - t0 < 30000) await new Promise((r) => setTimeout(r, 30));
+      if (this.menuWarm !== warm) return;
+      await compiled();
+      if (this.menuWarm !== warm) return;
       v.refreshEnv?.();
       await new Promise((r) => setTimeout(r, 400));
     } catch (error) {
       console.warn('主菜单着色器预热失败：', error);
     }
-    if (!this.menuWarm) return;
+    if (this.menuWarm !== warm) return;
     this.menuWarm = null;
     compiled.cancel();
     art.classList.add('off');
@@ -1216,53 +1325,79 @@ export class App {
    * 这几帧里的管线并行编译；编译好之后再真的画几帧，最后等显卡把队列跑完。
    * 按帧数而不是帧时间判断，慢显卡上也不会白等；用定时器轮询，后台标签页里也能走完。
    */
-  private async warmUp(): Promise<void> {
+  private async warmUp(signal = this.loadingLifetime.signal): Promise<void> {
     const v = this.view;
+    const gl = v.gpuInfo?.().backend === 'WebGL2';
+    const map = this.run?.map;
+    const loading = this.state === 'ready';
+    let phase = tr('提交首批画面');
+    let compiling = false;
+    let since = performance.now();
+    let lastSecond = -1;
+    const report = (): void => {
+      if (!loading || signal.aborted || document.hidden) return;
+      const sec = Math.floor((performance.now() - since) / 1000);
+      if (lastSecond === sec) return;
+      lastSecond = sec;
+      const label = compiling && gl ? tr`编译着色器：已编好 ${v.compiledPrograms} 个 · ${sec} 秒`
+        : compiling && sec >= 5 ? tr`编译着色器（第一次进入会慢一些）：${sec} 秒`
+        : sec >= 1 ? tr`${phase} · ${sec} 秒` : phase;
+      this.showLoading(label, 0.99, map);
+      if (compiling && gl && sec >= 5) this.ui.loadingNote?.(tr('现在用的是 WebGL2（这个浏览器没有 WebGPU）：第一次进一张地图要把一百多个着色器一个一个编好，可能要一两分钟，停在这里是正常的，请别刷新。编好的浏览器会存着，下次再进快很多；画质调到“低”（没有阴影）第一次也能快三倍左右。'));
+    };
+    const stage = (label: string, compile = false): void => {
+      this.assertActive(signal);
+      phase = label;
+      compiling = compile;
+      since = performance.now();
+      lastSecond = -1;
+      report();
+    };
     const frames = async (n: number): Promise<void> => {
       const target = v.frames + n;
       let observedFrames = v.frames;
       let lastCheck = performance.now();
       let stalledMs = 0;
-      while (v.frames < target) {
-        this.assertActive();
-        const now = performance.now();
-        if (document.hidden || v.frames !== observedFrames) stalledMs = 0;
-        else stalledMs += now - lastCheck;
-        observedFrames = v.frames;
-        lastCheck = now;
-        if (stalledMs >= 60000) throw new Error('画面预热无进展，请重试或降低画质');
-        await new Promise((r) => setTimeout(r, 30));
-      }
+      const visibility = (): void => { lastCheck = performance.now(); stalledMs = 0; };
+      // Some mobile browsers freeze the JS event loop completely in the background.
+      // No timeout tick is guaranteed to observe document.hidden before resuming.
+      document.addEventListener('visibilitychange', visibility);
+      try {
+        while (v.frames < target) {
+          this.assertActive(signal);
+          const now = performance.now();
+          if (document.hidden || v.frames !== observedFrames) stalledMs = 0;
+          else stalledMs += now - lastCheck;
+          observedFrames = v.frames;
+          lastCheck = now;
+          if (stalledMs >= 60000) throw new Error('画面预热无进展，请重试或降低画质');
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      } finally { document.removeEventListener('visibilitychange', visibility); }
     };
     v.setWarm(true);
     let compiled: ReturnType<WorldView['parallelCompile']> | null = null;
+    const progress = loading ? setInterval(report, 300) : undefined;
     try {
+      stage(tr('提交首批画面'));
       compiled = v.parallelCompile();
       await frames(6);
       // WebGL2 分批编译：一个几百毫秒，第一次进要半分钟到一两分钟。加载界面写出编到第几个、等了几秒，等的时间放宽。
       // 玩家反馈“卡在进度条最后进不去”：停在 99% 一动不动像是死了，刷新又得从头编。几秒以后在底下说清楚这是正常的、别刷新
       // （编好的浏览器会存着：着色器代码每次一字不差，见 render/stableShaders.ts）。WebGPU 一般几秒就好，超过 5 秒也写出秒数
-      const gl = v.gpuInfo().backend === 'WebGL2';
-      const map = this.run?.map;
-      const loading = this.state === 'ready';
-      const t0 = performance.now();
-      const progress = setInterval(() => {
-        const sec = Math.round((performance.now() - t0) / 1000);
-        if (gl) this.showLoading(tr`编译着色器：已编好 ${v.compiledPrograms} 个 · ${sec} 秒`, 0.99, map);
-        else if (loading && sec >= 5) this.showLoading(tr`编译着色器（第一次进入会慢一些）：${sec} 秒`, 0.99, map);
-        if (gl && loading && sec >= 5) this.ui.loadingNote?.(tr('现在用的是 WebGL2（这个浏览器没有 WebGPU）：第一次进一张地图要把一百多个着色器一个一个编好，可能要一两分钟，停在这里是正常的，请别刷新。编好的浏览器会存着，下次再进快很多；画质调到“低”（没有阴影）第一次也能快三倍左右。'));
-      }, 300);
-      try {
-        await waitForOperation(compiled(), this.lifetime.signal, gl ? 300000 : 60000, tr('着色器编译'));
-      } finally {
-        clearInterval(progress);
-      }
+      stage(tr('编译着色器（第一次进入会慢一些）'), true);
+      await waitForOperation(compiled(), signal, gl ? 300000 : 60000, tr('着色器编译'));
+      if (loading && gl) this.ui.loadingNote?.('');
       // 云的噪声还在后台线程里算的话等它（一般早就好了），环境贴图要带上云
-      await waitForOperation(cloudNoiseSettled(), this.lifetime.signal, 60000, tr('显卡准备'));
+      stage(tr('准备天空光照'));
+      await waitForOperation(cloudNoiseSettled(), signal, 60000, phase);
       v.refreshEnv?.();
+      stage(tr('绘制首帧'));
       await frames(3);
-      await waitForOperation(v.gpuIdle(), this.lifetime.signal, 60000, tr('显卡准备'));
+      stage(tr('等待显卡完成绘制'));
+      await waitForOperation(v.gpuIdle(), signal, 60000, phase);
     } finally {
+      clearInterval(progress);
       compiled?.cancel();
       v.setWarm(false);
     }
@@ -1862,6 +1997,7 @@ export class App {
     let handled = true;
     if (this.state === 'disposed') handled = false;
     else if (this.ui.hasModal) this.ui.closeModal();
+    else if (this.cancelRun) this.cancelRun();
     else if (this.photoPanel) this.closePhoto();
     else if (this.replay) this.closeReplay();
     else if (this.creditsOn) this.endCredits(false);
@@ -2102,7 +2238,8 @@ export class App {
       return;
     }
     if (a === 'pause') {
-      if (this.state === 'playing') this.pause();
+      if (this.cancelRun) this.cancelRun();
+      else if (this.state === 'playing') this.pause();
       else if (this.state === 'paused' && !this.ui.hasModal) this.resume();
       return;
     }
@@ -2226,9 +2363,17 @@ export class App {
   private frame = (now: number): void => {
     if (this.disposed || this.gpuInterrupted) return;
     this.frameId = requestAnimationFrame(this.frame);
+    if (this.loadingRun && this.loadingLifetime.signal.aborted) return;
     try {
       this.tick(now);
     } catch (error) {
+      if (this.loadingRun && this.state === 'ready') {
+        // A rejected material or driver error during the warm-up belongs to the
+        // map attempt. Stop drawing this scene, then let its owner clean it up.
+        this.loadFault = error || new Error('画面预热失败');
+        this.loadingLifetime.abort();
+        return;
+      }
       // A failed frame must not keep throwing and advancing flight every refresh.
       console.error('游戏运行中断', error);
       // 偶尔一帧出错，不该让这一趟白飞：先替玩家存一份（存之前会查，坏掉的飞行状态不会写进去，盖不掉上一份）
@@ -2249,6 +2394,8 @@ export class App {
     // Reset timing so returning to the page cannot count hidden time as a slow frame.
     if (document.hidden) {
       this.last = now;
+      this.presentation.reset();
+      this.pendingVisualDt = 0;
       this.frames = this.fpsT = this.frameMax = 0;
       this.lowFps = this.lowFpsSum = 0;
       return;
@@ -2263,7 +2410,12 @@ export class App {
     this.last = now;
     const frameSeconds = Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0;
     const dt = Math.min(frameSeconds, 0.1);
-    this.frames++;
+    // Only drawing is capped in flight. Input polling, physics, timers and audio
+    // still run at the original cadence. Warm-up needs every available frame.
+    const limit = this.state === 'playing' && !this.rewarming && !this.view.compiling && !this.replay && !this.photoPending
+      ? flightFrameLimit(this.settings.flightFrameRate, this.touchDisplay) : 0;
+    const paint = this.presentation.due(now, limit);
+    if (paint) this.frames++;
     this.input.pollPad?.(dt);
     // 菜单里右摇杆上下滚动长页面（操作说明、飞行记录、设置）
     if (!this.input.active && this.input.pad.connected && this.input.pad.lookY) padScroll(this.root, this.input.pad.lookY * 1100 * dt);
@@ -2370,13 +2522,17 @@ export class App {
       this.stepPhoto(dt);
       this.replayKeys();
       this.stepReplay(s, renderDt);
-      this.view.render(s, { dt: renderDt, t: this.t, alpha, replay: !!this.replay });
-      if (this.photoPending) {
-        this.photoPending = false;
-        this.savePhoto();
+      this.pendingVisualDt = Math.min(0.1, this.pendingVisualDt + renderDt);
+      if (paint) {
+        this.view.render(s, { dt: this.pendingVisualDt, t: this.t, alpha, replay: !!this.replay });
+        this.pendingVisualDt = 0;
+        if (this.photoPending) {
+          this.photoPending = false;
+          this.savePhoto();
+        }
+        this.hud.update(s, this.view, this.settings, this.t);
+        if (this.view.rig.mode === 'cockpit') this.view.drawInstruments(this.t, this.instrumentData(s));
       }
-      this.hud.update(s, this.view, this.settings, this.t);
-      this.view.drawInstruments(this.t, this.instrumentData(s));
       this.listenForWalls(s, dt);
       this.listenFromCamera(s, dt);
       this.touch?.setMode(!this.input.touchActive ? 'off' : this.photoPanel ? 'photo' : this.state !== 'playing' || this.replay || this.creditsOn ? 'off' : 'fly');
@@ -2385,6 +2541,7 @@ export class App {
       this.audio.update(this.audioState(this.state !== 'playing' && (!this.replay || !!this.photoPanel)), dt);
     } else {
       // 菜单背景：长焦、贴着地面绕直升机慢慢转，直升机在画面右边（左边是标题和菜单），背后是谷地和雪山
+      this.pendingVisualDt = 0;
       this.idleAngle += dt * 0.022;
       const c = this.view.heli.root.position;
       const r = 21;
@@ -2422,7 +2579,9 @@ export class App {
     }
     // Ignore isolated loading stalls, but do not permanently exempt a device running below 10 FPS.
     if (this.frameMax > 0.5 && this.fps >= 10) return;
-    if (this.fps >= 30) {
+    // 29.97 FPS is a healthy 30 FPS presentation, not a reason to blur a tablet.
+    const floor = flightFrameLimit(this.settings.flightFrameRate, this.touchDisplay) === 30 ? 27 : 30;
+    if (this.fps >= floor) {
       this.lowFps = this.lowFpsSum = 0;
       return;
     }

@@ -8,7 +8,7 @@
 import * as THREE from 'three/webgpu';
 import { clamp, float, Fn, max, mix, smoothstep, step, texture, uniform, vec2, vec3 } from 'three/tsl';
 import { Perlin2 } from '../core/noise';
-import type { Heightfield } from '../sim/terrain';
+import { Heightfield } from '../sim/terrain';
 
 const empty = new THREE.DataTexture(new Uint16Array([0, 0, 0, 0]), 2, 2, THREE.RedFormat, THREE.HalfFloatType);
 empty.magFilter = THREE.LinearFilter;
@@ -20,6 +20,7 @@ const mapSize = uniform(1);
 const active = uniform(0);
 /** 外面一层的边长（0 = 没有）。真实地形的视野有几十公里：贴图左半边是里层，右半边是外层，还是只占一张贴图的位置 */
 const outerSize = uniform(0);
+const texel = uniform(0.5);
 /** 阴影边缘的软硬（米，竖直方向）：太阳越低，同样的高度差在地面上拉得越长 */
 const SOFT = 10;
 const soft = uniform(SOFT);
@@ -107,8 +108,21 @@ export function bakeShadowHeights(t: Heightfield, sunDir: THREE.Vector3, far: Fa
  * 换地图或换时段时调用。outer：地图外面还有一层（真实地形），两层必须一样大。
  * 真实地形的高程本身就是碎的，不用再加碎边
  */
-export function setSunMap(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null = null, outer: Heightfield | null = null): void {
-  const n = t.res;
+export function createSunHeightTexture(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null, outer: Heightfield | null, maxDimension: number): THREE.DataTexture | null {
+  const n = Math.min(t.res, Math.floor(maxDimension / (outer ? 2 : 1)));
+  if (n < 2) return null;
+  const fit = (grid: Heightfield): Heightfield => {
+    if (grid.res === n) return grid;
+    const data = new Float32Array(n * n);
+    // Resample the shadow input only. Keep the full extent and the original flight/collision grid.
+    const step = grid.size / (n - 1);
+    for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) {
+      data[z * n + x] = grid.heightAt(x * step - grid.half, z * step - grid.half);
+    }
+    return new Heightfield(grid.size, n, data);
+  };
+  t = fit(t);
+  outer = outer ? fit(outer) : null;
   const W = outer ? n * 2 : n;
   const half = new Uint16Array(W * n);
   if (outer) {
@@ -135,9 +149,20 @@ export function setSunMap(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | 
   tex.generateMipmaps = false;
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.needsUpdate = true;
+  return tex;
+}
+
+/** Rebuild only the visual shadow atlas; graphics hardware may cap its width. */
+export function setSunMap(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null = null, outer: Heightfield | null = null, maxDimension = Infinity): void {
+  const tex = createSunHeightTexture(t, sunDir, far, outer, maxDimension);
+  if (!tex) {
+    clearSunMap();
+    return;
+  }
   current?.dispose();
   current = tex;
   heightTex.value = tex;
+  texel.value = 1 / tex.image.height;
   mapSize.value = t.size;
   outerSize.value = outer ? outer.size : 0;
   soft.value = outer ? 3 : SOFT;
@@ -159,9 +184,12 @@ const shadowHeightAt = (p: THREE.Node<'vec3'>): THREE.Node<'vec2'> => {
   const inA = step(a.x.sub(0.5).abs(), float(0.5)).mul(step(a.y.sub(0.5).abs(), float(0.5)));
   const hasOuter = step(1, outerSize);
   const inB = step(b.x.sub(0.5).abs(), float(0.5)).mul(step(b.y.sub(0.5).abs(), float(0.5))).mul(hasOuter);
-  // 两半贴在一起，取样时别跨过中缝
-  const ax = mix(a.x, clamp(a.x, 0.001, 0.999).mul(0.5), hasOuter);
-  const uv = mix(vec2(clamp(b.x, 0.001, 0.999).mul(0.5).add(0.5), b.y), vec2(ax, a.y), inA);
+  // 把两层各自从首个像素中心采到末个像素中心，双线性采样不会跨过中缝。
+  const site = (v: THREE.Node<'vec2'>) => clamp(v, 0, 1).mul(float(1).sub(texel)).add(texel.mul(0.5));
+  const inner = site(a);
+  const outer = site(b);
+  const ax = mix(inner.x, inner.x.mul(0.5), hasOuter);
+  const uv = mix(vec2(outer.x.mul(0.5).add(0.5), outer.y), vec2(ax, inner.y), inA);
   return vec2(heightTex.sample(uv).level(float(0)).r, max(inA, inB));
 };
 

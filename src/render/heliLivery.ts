@@ -5,6 +5,8 @@
 // 朝上朝下的面用俯视那块，朝下的再染成机腹的深蓝。
 
 import * as THREE from 'three/webgpu';
+import { loadAircraftTexture } from './aircraftTexture';
+import { disposeTextures } from './disposeTextures';
 import { abs, bumpMap, dFdx, dFdy, float, mix, normalLocal, positionGeometry, smoothstep, step, texture, vec2, vec3, vec4 } from 'three/tsl';
 
 const COLOR_URL = 'models/heli_livery.webp';
@@ -31,11 +33,12 @@ let shared: { refs: number; job: Promise<LiveryTextures | null> } | null = null;
 
 async function load(): Promise<LiveryTextures | null> {
   try {
-    const loader = new THREE.TextureLoader();
-    const [color, detail] = await Promise.all([
-      loader.loadAsync(new URL(COLOR_URL, document.baseURI).href),
-      loader.loadAsync(new URL(DETAIL_URL, document.baseURI).href),
-    ]);
+    const [c, d] = await Promise.allSettled([loadAircraftTexture(COLOR_URL), loadAircraftTexture(DETAIL_URL)]);
+    if (c.status === 'rejected' || d.status === 'rejected') {
+      for (const result of [c, d]) if (result.status === 'fulfilled') disposeTextures([result.value]);
+      throw c.status === 'rejected' ? c.reason : (d as PromiseRejectedResult).reason;
+    }
+    const [color, detail] = [c.value, d.value];
     for (const t of [color, detail]) {
       t.flipY = false;
       t.anisotropy = 8;
@@ -62,8 +65,7 @@ export function releaseLivery(): void {
   const job = shared.job;
   shared = null;
   void job.then((t) => {
-    t?.color.dispose();
-    t?.detail.dispose();
+    if (t) disposeTextures([t.color, t.detail]);
   });
 }
 

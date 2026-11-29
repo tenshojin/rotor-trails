@@ -151,6 +151,8 @@ export interface Settings {
   quality: QualityId;
   /** 画质由游戏决定：按显卡选档，帧率长期撑不住时自动降一档。玩家自己改过画质就关掉 */
   autoQuality: boolean;
+  /** 飞行画面刷新上限；自动时纯触屏设备 30 帧，桌面跟随屏幕。 */
+  flightFrameRate: 'auto' | '30' | '60' | 'display';
   /** 光线追踪（屏幕空间：全局光照 + 反射 + 接触阴影），任意画质都可以单独开关 */
   rayTracing: boolean;
   /** 体积雾与光束（丁达尔效应），中及以上画质生效 */
@@ -186,6 +188,7 @@ export function defaultSettings(): Settings {
     lightning: true,
     quality: 'medium',
     autoQuality: true,
+    flightFrameRate: 'auto',
     rayTracing: false,
     volumetric: true,
     renderScale: 1,
@@ -287,6 +290,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     lightning: bool(r.lightning, d.lightning),
     quality: pick(r.quality, ['low', 'medium', 'high', 'ultra'] as const, d.quality),
     autoQuality: bool(r.autoQuality, d.autoQuality),
+    flightFrameRate: pick(r.flightFrameRate, ['auto', '30', '60', 'display'] as const, d.flightFrameRate),
     rayTracing: bool(r.rayTracing, d.rayTracing),
     volumetric: bool(r.volumetric, d.volumetric),
     renderScale: num(r.renderScale, 0.5, 1, d.renderScale),

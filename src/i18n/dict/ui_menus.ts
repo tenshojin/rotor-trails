@@ -3,6 +3,17 @@
 import type { Table } from '../index.ts';
 
 const table: Table = {
+  '取消加载': ['Cancel loading', '読み込みを中止'],
+  '重试此地图': ['Retry this map', 'このマップを再試行'],
+  '用低画质重试': ['Retry on Low quality', '低画質で再試行'],
+  '查看加载诊断': ['View loading details', '読み込み情報を見る'],
+  '加载诊断': ['Loading details', '読み込み情報'],
+  '可复制下面的信息，连同你遇到的现象一起反馈。': ['Copy the details below and include them when you describe the problem.', '以下の情報をコピーして、発生した状況と一緒にお知らせください。'],
+  '飞行帧率上限': ['Flight frame rate limit', '飛行時のフレームレート上限'],
+  '自动（触屏设备 30 帧）': ['Auto (30 FPS on touch devices)', '自動（タッチ端末は 30 fps）'],
+  '30 帧（省电）': ['30 FPS (power saving)', '30 fps（省電力）'],
+  '60 帧': ['60 FPS', '60 fps'],
+  '跟随屏幕刷新率': ['Display refresh rate', '画面のリフレッシュレートに合わせる'],
   '自动性能优化': ['Automatic performance tuning', 'パフォーマンス自動調整'],
   '持续掉帧时自动降低画质，最低档继续调整渲染分辨率。手动修改画质、光线追踪或分辨率后关闭，可在此重新开启。': ['Reduces quality during sustained low frame rates, then render resolution at the lowest preset. Manual quality, ray tracing or resolution changes turn this off; enable it again here.', '低フレームレートが続くと画質を下げ、最低画質では描画解像度を調整します。画質・レイトレーシング・解像度を手動で変えると無効になります。ここで再び有効にできます。'],
   '增加地形反弹光与金属反射，也会增加加载和渲染负担；低配设备建议关闭。': ['Adds terrain bounce lighting and metal reflections, with additional loading and rendering cost. Recommended off on less powerful devices.', '地形からの反射光と金属の映り込みを追加しますが、読み込みと描画の負荷も増加します。性能の低い端末ではオフを推奨します。'],

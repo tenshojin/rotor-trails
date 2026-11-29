@@ -3,6 +3,28 @@
 
 import { initI18n } from './i18n';
 
-await initI18n();
-const { boot } = await import('./boot');
-void boot();
+declare global {
+  interface Window {
+    __rotorBoot?: {
+      stage(next: 'language' | 'game' | 'physics' | 'graphics'): void;
+      fail(reason?: string, canRetry?: boolean): void;
+      handoff(): void;
+    };
+  }
+}
+
+// Deferring inside an async function also keeps top-level await out of the entry.
+async function start(): Promise<void> {
+  const status = window.__rotorBoot;
+  try {
+    status?.stage('language');
+    await initI18n();
+    status?.stage('game');
+    const { boot } = await import('./boot');
+    await boot();
+  } catch (error) {
+    console.error('Game startup failed', error);
+    status?.fail();
+  }
+}
+void start();
