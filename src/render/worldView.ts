@@ -583,8 +583,7 @@ export class WorldView {
       await tick();
       // A static menu never loads a 3D world. Start aircraft art only for the
       // first actual scene, alongside the terrain rather than after it.
-      void this.heli.startLoading();
-      void this.cockpit.startLoading();
+      const aircraft = Promise.all([this.cockpit.startLoading(), this.heli.startLoading()]);
       // 真实地形的网格有 1600 万格：雾、倒影、光照这些低频的东西用 10 米一格的副本
       const real = world.real;
       const lowT = real ? real.low : world.terrain;
@@ -764,7 +763,15 @@ export class WorldView {
       this.cockpit.minimapOuter = this.farGrid ? { canvas: makeMinimapOuter(map, this.farGrid, inner.minH, inner.maxH), size: this.farGrid.size } : null;
       if (!this.cockpit.loaded || !this.heli.extLoaded) {
         progress?.(0.92, tr('加载直升机模型'));
-        await abortable(Promise.all([this.cockpit.ready, this.heli.ready]), signal);
+        await abortable(aircraft, signal);
+      }
+      if (!this.cockpit.loaded) {
+        progress?.(0.92, tr('加载驾驶舱模型'));
+        throw this.cockpit.loadError ?? new Error('cockpit.glb: missing geometry');
+      }
+      if (!this.heli.extLoaded) {
+        progress?.(0.92, tr('加载直升机外观'));
+        throw this.heli.loadError ?? new Error('heli_ext.glb: missing geometry');
       }
       await abortable(this.padDetails.ready, signal);
       this.applySettings(this.settings, true);

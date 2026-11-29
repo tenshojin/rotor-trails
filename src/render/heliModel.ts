@@ -78,6 +78,7 @@ export class HeliModel {
   /** 外观模型加载完成（失败也会 resolve，extLoaded 为 false） */
   get ready(): Promise<void> { return this.startLoading(); }
   private loadJob?: Promise<void>;
+  loadError: unknown;
   /** 拍照：相当于快门很快，桨叶一片一片定住，不是虚的 */
   get frozen(): boolean {
     return this.stopped;
@@ -276,13 +277,24 @@ export class HeliModel {
   }
 
   startLoading(): Promise<void> {
-    return this.loadJob ??= this.disposed ? Promise.resolve() : this.loadExt().catch((e) => console.warn('外观模型加载失败，使用程序外观：', e));
+    if (this.loadJob) return this.loadJob;
+    if (this.disposed) return Promise.resolve();
+    const reload = this.loadError !== undefined;
+    this.loadError = undefined;
+    return this.loadJob = this.loadExt(reload).catch((error) => {
+      if (this.disposed) return;
+      this.loadError = error;
+      this.releasePaint();
+      console.warn('外观模型加载失败：', error);
+    }).finally(() => {
+      if (!this.extLoaded) this.loadJob = undefined;
+    });
   }
 
-  /** 加载 Blender 外观模型；成功后隐藏程序生成的外观（失败时保留，游戏照常可玩）。 */
-  private async loadExt(): Promise<void> {
+  /** 准备好整套外观之后，再替换预览使用的程序模型。 */
+  private async loadExt(reload: boolean): Promise<void> {
     this.usesLivery = true;
-    const [gltf, livery] = await Promise.all([loadGltf(EXT_URL), acquireLivery()]);
+    const [gltf, livery] = await Promise.all([loadGltf(EXT_URL, { required: true, reload }), acquireLivery()]);
     const scene = gltf.scene;
     const resources = modelResources(scene);
     if (this.disposed) {
@@ -297,47 +309,66 @@ export class HeliModel {
       resources.dispose();
       throw new Error('heli_ext.glb 缺少节点');
     }
-    this.extResources = resources;
-    for (const o of this.proc) o.visible = false;
     // 涂装：机身一个材质，逐像素从贴图取（贴图没到就是纯色，但白漆要压暗：
     // 反照率 0.8 太高，山和水都暗，曝光开得大，追尾视角里机身一片死白，看不出形状）
     const painted = new Map<THREE.Material, THREE.Material>();
-    scene.traverse((o) => {
-      const m = o as THREE.Mesh;
-      if (!m.isMesh) return;
-      m.castShadow = true;
-      m.receiveShadow = true;
-      const paint = m.material as THREE.MeshStandardMaterial;
-      if (paint.name !== 'cp_paint') return;
-      let next = painted.get(paint);
-      if (!next) {
-        if (livery) {
-          next = liveryMaterial(paint, livery);
-          this.mats.push(next);
-        } else {
-          paint.color.multiplyScalar(0.72);
-          next = paint;
+    const newMaterials: THREE.Material[] = [];
+    const newGeometries: THREE.BufferGeometry[] = [];
+    const blades: THREE.Mesh[] = [];
+    const bladeMaterials: THREE.MeshStandardMaterial[] = [];
+    try {
+      scene.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        m.castShadow = true;
+        m.receiveShadow = true;
+        const paint = m.material as THREE.MeshStandardMaterial;
+        if (paint.name !== 'cp_paint') return;
+        let next = painted.get(paint);
+        if (!next) {
+          if (livery) {
+            next = liveryMaterial(paint, livery);
+            newMaterials.push(next);
+          } else {
+            paint.color.multiplyScalar(0.72);
+            next = paint;
+          }
+          painted.set(paint, next);
         }
-        painted.set(paint, next);
+        m.material = next;
+      });
+      main.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh || !m.name.startsWith('blades')) return;
+        blades.push(m);
+        for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
+          const sm = mat as THREE.MeshStandardMaterial;
+          sm.transparent = true;
+          bladeMaterials.push(sm);
+        }
+      });
+      // 合并各组的阴影网格，再把整套外观挂到飞机上。
+      for (const part of [body, main, tail]) {
+        const proxies = mergeShadowCasters(part);
+        newGeometries.push(...proxies.geometries);
+        newMaterials.push(...proxies.materials);
       }
-      m.material = next;
-    });
+    } catch (error) {
+      for (const g of newGeometries) g.dispose();
+      for (const m of newMaterials) m.dispose();
+      resources.dispose();
+      throw error;
+    }
+    this.extResources = resources;
+    for (const g of newGeometries) this.geos.add(g);
+    this.mats.push(...newMaterials);
+    this.glbBlades.push(...blades);
+    this.glbBladeMats.push(...bladeMaterials);
     this.root.add(body);
     // 主旋翼：桨毂与桨叶放进一个随转速旋转的子组（桨毂位置与程序旋翼相同）
     this.rotor.position.copy(main.position);
     this.rotor.add(this.rotorSpin);
     for (const c of [...main.children]) this.rotorSpin.add(c);
-    this.rotorSpin.traverse((o) => {
-      const m = o as THREE.Mesh;
-      if (m.isMesh && m.name.startsWith('blades')) {
-        this.glbBlades.push(m);
-        for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
-          const sm = mat as THREE.MeshStandardMaterial;
-          sm.transparent = true;
-          this.glbBladeMats.push(sm);
-        }
-      }
-    });
     this.tailRotor.position.copy(tail.position);
     for (const c of [...tail.children]) this.tailRotor.add(c);
     // 灯装在模型上它们真正的位置：航行灯在平尾两端，防撞灯在垂尾顶上
@@ -345,13 +376,7 @@ export class HeliModel {
     this.navLights[1].position.set(1.13, 0.72, 5.38);
     this.navLights[2].position.set(0, 0.78, 7.32);
     this.beacon.position.set(0, 1.82, 7.26);
-    // 机身外壳、桨毂、尾桨这些多材质的组在阴影里各合成一个只投影的网格（见 shadowProxy.ts）；
-    // 主旋翼桨叶是透明材质、转快了不投影，不合
-    for (const part of [body, this.rotorSpin, this.tailRotor]) {
-      const proxies = mergeShadowCasters(part);
-      for (const g of proxies.geometries) this.geos.add(g);
-      this.mats.push(...proxies.materials);
-    }
+    for (const o of this.proc) o.visible = false;
     this.extLoaded = true;
   }
 
@@ -414,9 +439,14 @@ export class HeliModel {
     for (const g of this.geos) g.dispose();
     for (const m of new Set(this.mats)) m.dispose();
     this.extResources?.dispose();
-    if (this.usesLivery) releaseLivery();
+    this.releasePaint();
     this.root.clear();
     this.geos.clear();
     this.glbBlades.length = this.glbBladeMats.length = this.mats.length = this.proc.length = 0;
+  }
+
+  private releasePaint(): void {
+    if (this.usesLivery) releaseLivery();
+    this.usesLivery = false;
   }
 }

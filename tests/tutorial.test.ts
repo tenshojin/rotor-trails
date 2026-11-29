@@ -223,6 +223,23 @@ describe('教学状态与提示', () => {
     expect(t.missionLocked).toBe(false);
   });
 
+  it('直接开始最后一课时，在任务完成的同一帧保存降落课进度', () => {
+    const s = session();
+    const t = new Tutorial(defaultSettings());
+    const completed: number[] = [];
+    t.onLesson = (lesson) => completed.push(lesson);
+    t.start(s, LESSONS.length - 1);
+    jump(t, s, 'down');
+    t.update(s, 1 / 60, ctx());
+    expect(completed).toEqual([]);
+
+    // 落地任务结束会让飞行进入 complete 状态，不再更新教学。
+    s.mission.complete = true;
+    t.update(s, 1 / 60, ctx());
+    expect(completed).toEqual([LESSONS.length - 1]);
+    expect(t.done).toBe(true);
+  });
+
   it('按键放大显示，按下时亮起来', () => {
     const s = session();
     const t = new Tutorial(defaultSettings());

@@ -30,11 +30,11 @@ export class RealAssetLoad {
 
   setEstimate(bytes?: number): void { if (bytes !== undefined) this.estimate = bytes; }
 
-  read(file: string): Promise<Blob> {
+  read(file: string, reload = false): Promise<Blob> {
     if (this.signal?.aborted) return Promise.reject(this.signal.reason);
     const existing = this.pending.get(file);
     if (existing) return existing;
-    const work = this.load(file).finally(() => this.pending.delete(file));
+    const work = this.load(file, reload).finally(() => this.pending.delete(file));
     this.pending.set(file, work);
     return work;
   }
@@ -50,13 +50,13 @@ export class RealAssetLoad {
     this.progress(done, Math.max(this.estimate, done), { file, attempt });
   }
 
-  private async load(file: string): Promise<Blob> {
+  private async load(file: string, reload: boolean): Promise<Blob> {
     const url = new URL(this.def.base + file, document.baseURI).href;
     const retained: { prefix?: Prefix } = {};
     for (let attempt = 1; ; attempt++) {
       assertLive(this.signal);
       try {
-        return await this.attempt(url, file, attempt, retained);
+        return await this.attempt(url, file, attempt, retained, reload);
       } catch (error) {
         assertLive(this.signal);
         const permanent = error instanceof HttpError && error.status < 500 && ![408, 429].includes(error.status);
@@ -67,7 +67,7 @@ export class RealAssetLoad {
     }
   }
 
-  private async attempt(url: string, file: string, attempt: number, retained: { prefix?: Prefix }): Promise<Blob> {
+  private async attempt(url: string, file: string, attempt: number, retained: { prefix?: Prefix }, reload: boolean): Promise<Blob> {
     const request = new AbortController();
     const stop = (): void => request.abort(this.signal?.reason);
     this.signal?.addEventListener('abort', stop, { once: true });
@@ -84,7 +84,7 @@ export class RealAssetLoad {
       if (!prefix?.bytes || prefix.bytes >= prefix.length) prefix = undefined;
       const response = await fetch(url, {
         signal: request.signal,
-        ...(attempt > 1 ? { cache: 'reload' as const } : {}),
+        ...(reload || attempt > 1 ? { cache: 'reload' as const } : {}),
         ...(prefix ? { headers: { Range: 'bytes=' + prefix.bytes + '-', 'If-Range': prefix.etag } } : {}),
       });
       assertLive(request.signal);

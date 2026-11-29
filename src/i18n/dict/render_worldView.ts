@@ -8,6 +8,8 @@ const table: Table = {
   '加载航拍影像': ['Loading aerial imagery', '航空写真を読み込み中'],
   '构建建筑与植被': ['Placing buildings and vegetation', '建物と植生を配置中'],
   '加载直升机模型': ['Loading the helicopter', 'ヘリコプターを読み込み中'],
+  '加载驾驶舱模型': ['Loading the cockpit model', '操縦席モデルを読み込み中'],
+  '加载直升机外观': ['Loading the helicopter exterior', 'ヘリコプターの外装を読み込み中'],
   '编译着色器': ['Compiling shaders', 'シェーダーをコンパイル中'],
 };
 

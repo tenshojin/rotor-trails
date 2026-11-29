@@ -464,6 +464,8 @@ export const LESSONS: Lesson[] = [
         why: () => tr('下降速度不要超过 2.5 m/s。快了就松手，飞机会马上慢下来。'),
         keys: ['down'],
         spot: 'landing',
+        // 接地任务完成后飞行就停止更新教学，必须在这一帧记下最后一课。
+        quick: true,
         check: (s) => (s.mission.complete ? 1 : s.mission.main[0].progress * 0.9),
       },
     ],

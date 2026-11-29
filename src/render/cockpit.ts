@@ -182,6 +182,7 @@ export class Cockpit {
   /** 模型加载完成（失败也会 resolve，loaded 为 false） */
   get ready(): Promise<void> { return this.startLoading(); }
   private loadJob?: Promise<void>;
+  loadError: unknown;
   loaded = false;
   private detailShown = true;
   mapRange = 2000;
@@ -223,16 +224,24 @@ export class Cockpit {
   }
 
   startLoading(): Promise<void> {
-    return this.loadJob ??= this.disposed ? Promise.resolve() : this.load().catch((e) => {
-      this.dispose();
-      console.warn('驾驶舱模型加载失败：', e);
+    if (this.loadJob) return this.loadJob;
+    if (this.disposed) return Promise.resolve();
+    const reload = this.loadError !== undefined;
+    this.loadError = undefined;
+    return this.loadJob = this.load(reload).catch((error) => {
+      if (this.disposed) return;
+      this.loadError = error;
+      this.clearModel();
+      console.warn('驾驶舱模型加载失败：', error);
+    }).finally(() => {
+      if (!this.loaded) this.loadJob = undefined;
     });
   }
 
-  private async load(): Promise<void> {
+  private async load(reload: boolean): Promise<void> {
     this.usesLivery = true;
     const [modelResult, aoResult, giResult, liveryResult] = await Promise.allSettled([
-      loadGltf(MODEL_URL),
+      loadGltf(MODEL_URL, { required: true, reload }),
       loadAircraftTexture(AO_URL).catch((error) => {
         console.warn('驾驶舱 AO 贴图加载失败，使用未烘焙遮蔽的材质：', error);
         return null;
@@ -242,7 +251,6 @@ export class Cockpit {
     ]);
     const ao = aoResult.status === 'fulfilled' ? aoResult.value : null;
     const gi = giResult.status === 'fulfilled' ? giResult.value : null;
-    this.livery = liveryResult.status === 'fulfilled' ? liveryResult.value : null;
     if (modelResult.status === 'rejected') {
       if (ao) disposeTextures([ao]);
       if (gi) disposeTextures([gi]);
@@ -257,6 +265,7 @@ export class Cockpit {
       return;
     }
     this.sourceResources = resources;
+    this.livery = liveryResult.status === 'fulfilled' ? liveryResult.value : null;
     if (ao) {
       ao.flipY = false; // 与 glTF 的 UV 方向一致
       ao.channel = 1;
@@ -277,11 +286,13 @@ export class Cockpit {
     const roofGlass = this.makeGlassMaterial(true);
     const gaugeGlass = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.05, roughness: 0.04, metalness: 0, depthWrite: false, envMapIntensity: 0.5 });
     this.mats.add(glass).add(roofGlass).add(gaugeGlass);
+    let meshes = 0;
     // 模型里的标准材质换成节点材质（接上舱内补光）。有第二套 UV 的网格用烘焙的遮蔽，所以同一材质按有无 UV 各一份
     const interior = new Map<string, THREE.MeshStandardNodeMaterial>();
     scene.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.isMesh) {
+        if (m.geometry.getAttribute('position')?.count > 0) meshes++;
         const name = m.name;
         // 座舱内部只进最近两层阴影（图层 2，见 sunShadows.ts）：远处地面上的机影由直升机外观模型负责，
         // 上百个座舱零件不必在外面两层阴影里各画一遍
@@ -325,6 +336,7 @@ export class Cockpit {
         m.material = sm;
       }
     });
+    if (meshes === 0) throw new Error('cockpit.glb: empty geometry');
     // Replaced glTF materials are no longer used; their maps remain owned by
     // sourceResources and may be shared across several converted materials.
     for (const material of resources.materials) material.dispose();
@@ -737,13 +749,20 @@ export class Cockpit {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearModel();
+  }
+
+  private clearModel(): void {
     for (const g of this.geos) g.dispose();
     for (const m of this.mats) m.dispose();
     disposeTextures(this.textures);
     if (this.usesLivery) releaseLivery();
+    this.usesLivery = false;
+    this.livery = this.gi = this.paint = null;
     this.controls?.dispose();
     this.controls = null;
     this.sourceResources?.dispose();
+    this.sourceResources = null;
     this.geos.clear();
     this.mats.clear();
     this.textures.length = this.screens.length = this.wipers.length = this.pilotParts.length = 0;
@@ -753,6 +772,7 @@ export class Cockpit {
     this.ctl = {};
     this.root.clear();
     this.minimap = null;
+    this.minimapOuter = null;
     this.loaded = false;
   }
 }

@@ -18,16 +18,19 @@ function newDecoder() {
 let decoder: ReturnType<typeof newDecoder> | null = null;
 
 /** path：相对网站根目录的模型路径，例如 'models/trees.glb' */
-export async function loadGltf(path: string): Promise<GLTF> {
+export async function loadGltf(path: string, { required = false, reload = false } = {}): Promise<GLTF> {
   const ext = (window as { __modelExt?: string }).__modelExt ?? '';
-  const buffer = await withAssetDeadline(path, async (signal) => {
-    const blob = await new RealAssetLoad({ base: '' }, signal).read(path + ext);
+  const read = async (signal?: AbortSignal): Promise<ArrayBuffer> => {
+    const blob = await new RealAssetLoad({ base: '' }, signal).read(path + ext, reload);
     if (!ext) return blob.arrayBuffer();
     const s = atob((await blob.text()).trim());
     const bytes = new Uint8Array(s.length);
     for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
     return bytes.buffer;
-  }, undefined, 45_000);
+  };
+  // Essential geometry can take longer on a slow but progressing connection.
+  // RealAssetLoad already times out stalled transfers and retries the file.
+  const buffer = required ? await read() : await withAssetDeadline(path, read, undefined, 45_000);
   const active = decoder ??= newDecoder();
   active.users++;
   const parseManager = new LoadingManager();
