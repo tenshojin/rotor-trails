@@ -99,6 +99,7 @@ import type { InstrumentData } from './instruments';
 import { updateScreenScale } from './screenSize';
 import { drawingRatio } from './renderBudget';
 import { stableUniformOrder } from './stableShaders';
+import { releaseOnlyInitializedBindings } from './bindingRelease';
 import { clearPipelineErrors, installGpuErrorLog, shaderCompileError } from './gpuErrors';
 import { tr } from '../i18n';
 
@@ -322,6 +323,8 @@ export class WorldView {
     await this.renderer.init();
     // 每次生成的着色器代码一字不差，浏览器才认得出上次编好的（见 stableShaders.ts）。要在 init 之后：没有 WebGPU 时后端在 init 里换成 WebGL2
     stableUniformOrder(this.renderer);
+    // 建了还没画就释放的绘制对象不再把共用参数组的引用数多减一次（否则切画质时缓冲会被提前销毁，见 bindingRelease.ts）
+    releaseOnlyInitializedBindings(this.renderer);
     const backend = this.renderer.backend as unknown as { device?: { limits: { maxTextureDimension2D: number } }; gl?: WebGL2RenderingContext };
     if (backend.device) this.maxTextureDimension = this.maxRenderDimension = backend.device.limits.maxTextureDimension2D;
     else if (backend.gl) {
