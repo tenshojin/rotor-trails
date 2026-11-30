@@ -104,11 +104,23 @@ export function bakeShadowHeights(t: Heightfield, sunDir: THREE.Vector3, far: Fa
   return U;
 }
 
+/** 烤好的阴影高度（半精度），宽 width、高 height；有外层时左半边是里层，右半边是外层 */
+interface SunHeights {
+  data: Uint16Array;
+  width: number;
+  height: number;
+}
+
 /**
  * 换地图或换时段时调用。outer：地图外面还有一层（真实地形），两层必须一样大。
  * 真实地形的高程本身就是碎的，不用再加碎边
  */
 export function createSunHeightTexture(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null, outer: Heightfield | null, maxDimension: number): THREE.DataTexture | null {
+  const baked = bakeSunHeights(t, sunDir, far, outer, maxDimension);
+  return baked ? makeTexture(baked) : null;
+}
+
+function bakeSunHeights(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null, outer: Heightfield | null, maxDimension: number): SunHeights | null {
   const n = Math.min(t.res, Math.floor(maxDimension / (outer ? 2 : 1)));
   if (n < 2) return null;
   const fit = (grid: Heightfield): Heightfield => {
@@ -142,7 +154,11 @@ export function createSunHeightTexture(t: Heightfield, sunDir: THREE.Vector3, fa
         half[i] = THREE.DataUtils.toHalfFloat(U[i] + ragged.fbm((x * t.cell) / 90, (z * t.cell) / 90, 4) * 26);
       }
   }
-  const tex = new THREE.DataTexture(half, W, n, THREE.RedFormat, THREE.HalfFloatType);
+  return { data: half, width: W, height: n };
+}
+
+function makeTexture(h: SunHeights): THREE.DataTexture {
+  const tex = new THREE.DataTexture(h.data, h.width, h.height, THREE.RedFormat, THREE.HalfFloatType);
   tex.name = 'SunHeight';
   tex.magFilter = THREE.LinearFilter;
   tex.minFilter = THREE.LinearFilter;
@@ -152,21 +168,37 @@ export function createSunHeightTexture(t: Heightfield, sunDir: THREE.Vector3, fa
   return tex;
 }
 
-/** Rebuild only the visual shadow atlas; graphics hardware may cap its width. */
-export function setSunMap(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null = null, outer: Heightfield | null = null, maxDimension = Infinity): void {
-  const tex = createSunHeightTexture(t, sunDir, far, outer, maxDimension);
-  if (!tex) {
+/**
+ * Rebuild only the visual shadow atlas; graphics hardware may cap its width. Returns the texture in use.
+ *
+ * 同一张地图重算（换时段）时尺寸不变：新数据写进原来那张贴图，不换贴图、不销毁。
+ * 这张贴图挂在太阳光的颜色上（见 sunShadows.ts），不在材质里。three.js 对“材质没变、物体没动”的物体
+ * （低画质没有阴影和速度缓冲时，比如停机坪设备这类普通材质）不再每帧检查绑定，换一张新贴图它们看不见，
+ * 还拿着已经销毁的旧贴图画，每帧报 “Destroyed texture [SunHeight] used in a submit”，整帧画不出来（黑屏）。
+ * 尺寸只在换地图时变：那时地图上的物体都是新建的，第一帧会完整建绑定
+ */
+export function setSunMap(t: Heightfield, sunDir: THREE.Vector3, far: FarGrid | null = null, outer: Heightfield | null = null, maxDimension = Infinity): THREE.DataTexture | null {
+  const baked = bakeSunHeights(t, sunDir, far, outer, maxDimension);
+  if (!baked) {
     clearSunMap();
-    return;
+    return null;
   }
-  current?.dispose();
-  current = tex;
-  heightTex.value = tex;
+  let tex = current;
+  if (tex && tex.image.width === baked.width && tex.image.height === baked.height) {
+    (tex.image.data as Uint16Array).set(baked.data);
+    tex.needsUpdate = true;
+  } else {
+    tex = makeTexture(baked);
+    current?.dispose();
+    current = tex;
+    heightTex.value = tex;
+  }
   texel.value = 1 / tex.image.height;
   mapSize.value = t.size;
   outerSize.value = outer ? outer.size : 0;
   soft.value = outer ? 3 : SOFT;
   active.value = 1;
+  return tex;
 }
 
 export function clearSunMap(): void {
