@@ -221,7 +221,7 @@ export class UI {
    * 没学过操作直接进任务，头一分钟就摔，第一印象就坏了。
    * lang：右上角的语言切换（浏览器语言认错了的时候一眼能找到，三个名字用各自的文字写）
    */
-  main(opts: { warning: string | null; tutorialDone: boolean; newcomer?: boolean; lang?: Lang; cont?: { title: string; sub: string } | null }, on: { play: () => void; free: () => void; tutorial: () => void; settings: () => void; help: () => void; about: () => void; log?: () => void; lang?: (l: Lang) => void; cont?: () => void; retry?: () => void; retryLow?: () => void }): void {
+  main(opts: { warning: string | null; tutorialDone: boolean; newcomer?: boolean; lang?: Lang; cont?: { title: string; sub: string } | null }, on: { play: () => void; free: () => void; tutorial: () => void; settings: () => void; help: () => void; about: () => void; log?: () => void; lang?: (l: Lang) => void; cont?: () => void; retry?: () => void; retryLow?: () => void; retryGl?: () => void }): void {
     // 有飞到一半的存档：“继续飞行”放最上面、当主按钮
     const retry = on.retry ? `<button class="btn primary" data-a="retry">${tr`重试此地图`}</button>` : '';
     const cont = opts.cont && on.cont ? `<button class="btn ${retry ? '' : 'primary'} cont" data-a="cont"><span>${opts.cont.title}</span><small>${opts.cont.sub}</small></button>` : '';
@@ -239,7 +239,7 @@ export class UI {
           <div class="logo-sub">${tr`旋翼航迹 · 第一人称拟真直升机`}</div>
         </div>
         <div class="menu-col">
-          ${retry}${on.retryLow ? `<button class="btn" data-a="retry-low">${tr`用低画质重试`}</button>` : ''}
+          ${retry}${on.retryLow ? `<button class="btn" data-a="retry-low">${tr`用低画质重试`}</button>` : ''}${on.retryGl ? `<button class="btn" data-a="retry-gl">${tr`改用 WebGL2 重试`}</button>` : ''}
           ${cont}${opts.newcomer ? train + play + free : play + free + train}
           ${on.log ? `<button class="btn" data-a="log">${tr`飞行记录`}</button>` : ''}
           <button class="btn" data-a="settings">${tr`设置`}</button>
@@ -249,7 +249,7 @@ export class UI {
         <div class="menu-foot">${opts.warning ? `<div class="warnbox" role="status">${opts.warning}</div>` : ''}<span>v${VERSION} · ${tr`没有时间限制，按自己的节奏飞行`}</span>${this.loadDiagnostic ? ` <button class="foot-link" data-a="load-details">${tr`查看加载诊断`}</button>` : ''}${inArtifact() ? '' : ` <button class="foot-link" data-a="feedback">${tr`反馈问题和建议`}</button>`}</div>
       </div>`),
     );
-    this.bind(el, { cont: () => on.cont?.(), play: on.play, free: on.free, tutorial: on.tutorial, settings: on.settings, help: on.help, about: on.about, log: () => on.log?.(), lang: (b) => on.lang?.(b.dataset.v as Lang), retry: () => on.retry?.(), 'retry-low': () => on.retryLow?.(), 'load-details': () => this.showLoadDiagnostic(), feedback: () => openFeedback('main-menu') });
+    this.bind(el, { cont: () => on.cont?.(), play: on.play, free: on.free, tutorial: on.tutorial, settings: on.settings, help: on.help, about: on.about, log: () => on.log?.(), lang: (b) => on.lang?.(b.dataset.v as Lang), retry: () => on.retry?.(), 'retry-low': () => on.retryLow?.(), 'retry-gl': () => on.retryGl?.(), 'load-details': () => this.showLoadDiagnostic(), feedback: () => openFeedback('main-menu') });
   }
 
   /** 飞行训练的课程表 */

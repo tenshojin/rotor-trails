@@ -6,6 +6,7 @@ const table: Table = {
   '取消加载': ['Cancel loading', '読み込みを中止'],
   '重试此地图': ['Retry this map', 'このマップを再試行'],
   '用低画质重试': ['Retry on Low quality', '低画質で再試行'],
+  '改用 WebGL2 重试': ['Retry with WebGL2', 'WebGL2 で再試行'],
   '查看加载诊断': ['View loading details', '読み込み情報を見る'],
   '加载诊断': ['Loading details', '読み込み情報'],
   '可复制下面的信息，连同你遇到的现象一起反馈。': ['Copy the details below and include them when you describe the problem.', '以下の情報をコピーして、発生した状況と一緒にお知らせください。'],

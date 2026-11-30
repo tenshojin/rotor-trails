@@ -99,6 +99,7 @@ import type { InstrumentData } from './instruments';
 import { updateScreenScale } from './screenSize';
 import { drawingRatio } from './renderBudget';
 import { stableUniformOrder } from './stableShaders';
+import { clearPipelineErrors, installGpuErrorLog, shaderCompileError } from './gpuErrors';
 import { tr } from '../i18n';
 
 export interface FrameInfo {
@@ -283,6 +284,8 @@ export class WorldView {
     const forceWebGL = params.get('backend') === 'webgl';
     // ?gputime=1：用 GPU 时间戳测每帧渲染耗时（window.__gpuMs，毫秒；调画质档位用）
     this.trackGpu = params.get('gputime') === '1';
+    // 管线编不好时 three.js 只在控制台写原因：记下来，加载失败时写进加载诊断（见 gpuErrors.ts）
+    installGpuErrorLog();
     this.renderer = new THREE.WebGPURenderer({ canvas, antialias: false, powerPreference: 'high-performance', reversedDepthBuffer: true, forceWebGL, trackTimestamp: this.trackGpu });
     const r = this.renderer;
     r.onDeviceLost = (info: { message?: string }) => {
@@ -951,6 +954,8 @@ export class WorldView {
     // （WebGL2 的 KHR_parallel_shader_compile 试过两次，都不开：2026-11-11 加载时不再空画以后，编译全落在预热里，
     //  并行预热 60 秒、一个一个同步编 36 秒；之前那次 44.1 s 对 44.4 s。还怕个别驱动不报“编好了”）
     if (!B.isWebGPUBackend) return this.budgetCompile();
+    installGpuErrorLog();
+    clearPipelineErrors();
     const list: Array<Promise<void>> = [];
     const pipelineData = new Set<PipelineData>();
     const get = P.getForRender;
@@ -999,7 +1004,8 @@ export class WorldView {
           done = n;
         }
         if (failures.length) throw failures[0].reason;
-        for (const data of pipelineData) if (data.error) throw new Error('着色器编译失败，请重试或降低画质');
+        // 带上 three.js 报的原因（哪个材质、哪一行、驱动说了什么），玩家的加载诊断和反馈里才看得到
+        for (const data of pipelineData) if (data.error) throw shaderCompileError();
       } finally {
         cancel();
       }

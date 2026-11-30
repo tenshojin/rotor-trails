@@ -147,6 +147,29 @@ describe('shader compilation recovery', () => {
     expect(backend.get).toHaveBeenCalledOnce();
   });
 
+  it('carries the reason three.js logged into the load failure (shown in the load diagnostic)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const data = { pipeline: undefined, error: false };
+    const getForRender = vi.fn((_ro: unknown, promises: Promise<void>[]) => {
+      promises.push(Promise.resolve().then(() => {
+        THREE.error('WebGPURenderer: Async render pipeline creation failed (MeshStandardNodeMaterial): Internal error: Mali compile failed');
+        data.error = true;
+      }));
+      return {};
+    });
+    const pipelines = { getForRender };
+    const view = emptyView();
+    Object.assign(view, { renderer: { _pipelines: pipelines, backend: { isWebGPUBackend: true, get: vi.fn(() => data), draw: vi.fn() } } });
+    // 上一轮留下的报错不算这一轮的
+    THREE.error('WebGPURenderer: Render pipeline creation failed (Old): stale');
+    const done = view.parallelCompile();
+    pipelines.getForRender({}, undefined as unknown as Promise<void>[]);
+    const failure = (await done().then(() => null, (e: unknown) => e)) as Error;
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.name).toBe('ShaderCompileError');
+    expect(failure.message).toBe('着色器编译失败：Async render pipeline creation failed (MeshStandardNodeMaterial): Internal error: Mali compile failed');
+  });
+
   it('can synchronously restore draw hooks while an outstanding compile remains unsettled', async () => {
     let resolve!: () => void;
     const compile = new Promise<void>((done) => { resolve = done; });

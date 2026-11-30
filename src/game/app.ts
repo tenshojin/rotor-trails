@@ -13,6 +13,7 @@ import { ScenicCruise, vistasOf } from '../sim/cruise';
 import { FixedStepper } from '../core/stepper';
 import { FramePacer, flightFrameLimit } from './framePacing';
 import { WorldView } from '../render/worldView';
+import { isShaderCompileError } from '../render/gpuErrors';
 import { DEFAULT_PITCH } from '../render/cameraRig';
 import type { InstrumentData } from '../render/instruments';
 import { Hud } from '../ui/hud';
@@ -207,6 +208,8 @@ export class App {
   private loadingRun = false;
   private loadWarning: string | null = null;
   private retryRun: RunConfig | null = null;
+  /** 上次加载失败是 WebGPU 编不好着色器：主菜单多一个“改用 WebGL2 重试”（有的手机显卡驱动编不了，换 WebGL2 通常能进） */
+  private glFallback = false;
   private loadStage = '';
   private cancelRun: (() => void) | undefined;
   private loadFault: unknown;
@@ -697,6 +700,7 @@ export class App {
         cont: () => last && this.loadFlight(last.save),
         retry: this.retryRun ? () => this.retryLoading(false) : undefined,
         retryLow: this.retryRun && (this.settings.quality !== 'low' || this.settings.rayTracing) ? () => this.retryLoading(true) : undefined,
+        retryGl: this.retryRun && this.glFallback ? () => this.reloadWithWebGL() : undefined,
         lang: (l) => this.applySettings({ ...this.settings, lang: l }),
         play: () => this.mapSelect(),
         free: () => this.freeSelect(),
@@ -1067,6 +1071,13 @@ export class App {
     } else this.hud.toast(tr('手柄断开了'), 'info', 2200);
   }
 
+  /** 带上 ?backend=webgl 重新打开页面（只这一次；下次正常打开还是先试 WebGPU） */
+  private reloadWithWebGL(): void {
+    const url = new URL(location.href);
+    url.searchParams.set('backend', 'webgl');
+    location.assign(url.href);
+  }
+
   private retryLoading(low: boolean): void {
     if (this.state === 'menu' && this.retryRun) void this.startRun(this.retryRun, low);
   }
@@ -1079,6 +1090,7 @@ export class App {
     this.loadingRun = true;
     this.loadWarning = null;
     this.retryRun = null;
+    this.glFallback = false;
     this.loadFault = null;
     this.loadStage = tr('生成地形');
     const owner = this.loadingLifetime = new AbortController();
@@ -1110,6 +1122,9 @@ export class App {
         // main() also accepts formatted notices; never pass unescaped error or resource text.
         const stage = this.loadStage.replace(/[&<>]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
         this.loadWarning = tr`上次加载停在「${stage}」。已保存的进度不受影响。`;
+        // 已经是低画质时“用低画质重试”不出现，只剩“重试”：同一台设备再编一遍多半还是失败，给一条换 WebGL2 的路
+        this.glFallback = isShaderCompileError(cause) && this.view.gpuInfo().backend === 'WebGPU' && !(globalThis as { __artifact?: boolean }).__artifact;
+        if (this.glFallback) this.loadWarning += '<br>' + tr`显卡驱动没能编好这张图的着色器：可以点“改用 WebGL2 重试”，第一次进图会慢一些。`;
       }
       owner.abort();
       this.session?.dispose();

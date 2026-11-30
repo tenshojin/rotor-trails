@@ -697,6 +697,38 @@ describe('运行与加载恢复', () => {
     expect(vi.mocked(app.ui.main).mock.lastCall?.[1].retry).toEqual(expect.any(Function));
   });
 
+  it('WebGPU 编不好着色器：主菜单给“改用 WebGL2 重试”，点了带上 backend=webgl 重新打开', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    app.settings.quality = 'low';
+    app.settings.rayTracing = false;
+    const failure = Object.assign(new Error('着色器编译失败：Async render pipeline creation failed (Sky): Internal error'), { name: 'ShaderCompileError' });
+    vi.spyOn(app as any, 'loadRun').mockRejectedValueOnce(failure);
+    await app.startRun({ map: TRAINING, weather: 'clear', assist: 'novice', tutorial: true });
+    const [opts, on] = vi.mocked(app.ui.main).mock.lastCall!;
+    expect(app.ui.loadingFailure).toHaveBeenCalledWith(expect.any(String), failure.message);
+    expect(on.retry).toEqual(expect.any(Function));
+    expect(on.retryLow).toBeUndefined(); // 已经是低画质
+    expect(on.retryGl).toEqual(expect.any(Function));
+    expect(opts.warning).toContain('WebGL2');
+    const assign = vi.fn();
+    vi.stubGlobal('location', { href: 'https://example.test/rotor-trails/?lang=ja', assign });
+    on.retryGl!();
+    expect(assign).toHaveBeenCalledWith('https://example.test/rotor-trails/?lang=ja&backend=webgl');
+  });
+
+  it('别的加载失败、已经在 WebGL2 上：不给改用 WebGL2，重新加载时收起', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const run = vi.spyOn(app as any, 'loadRun');
+    run.mockRejectedValueOnce(new Error('models/cockpit.glb: HTTP 404'));
+    await app.startRun({ map: TRAINING, weather: 'clear', assist: 'novice', tutorial: true });
+    expect(vi.mocked(app.ui.main).mock.lastCall![1].retryGl).toBeUndefined();
+    (app.view as any).gpuInfo = () => ({ backend: 'WebGL2', name: 'test' });
+    run.mockRejectedValueOnce(Object.assign(new Error('着色器编译失败'), { name: 'ShaderCompileError' }));
+    await app.startRun({ map: TRAINING, weather: 'clear', assist: 'novice', tutorial: true });
+    expect(vi.mocked(app.ui.main).mock.lastCall![1].retryGl).toBeUndefined();
+    expect(vi.mocked(app.ui.main).mock.lastCall![0].warning).not.toContain('WebGL2');
+  });
+
   it('后台浏览器暂停动画不会误报预热卡死，销毁仍会停止等待', async () => {
     vi.useFakeTimers();
     Object.assign(document, { hidden: true });

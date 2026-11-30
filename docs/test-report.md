@@ -5,6 +5,24 @@
 
 测试日期：2026-11-05 · 测试环境：Windows 11、RTX 5070 Ti Laptop GPU、Node.js 24.22.1、Chrome 156.0.8078.76（无头模式）与 Claude 桌面应用内置浏览器（Chromium）
 
+## 0zu. 本轮更新：安卓手机“着色器编译失败”——写出原因、给 WebGL2 的路（2026-11-30）
+
+反馈邮件：`v1.1 · WebGPU · arm valhall · Chrome 132 · Android · low`，训练场停在 99%“编译着色器”，8 秒后报“着色器编译失败，请重试或降低画质”。这句话来自 `WorldView.parallelCompile`：three.js 编某条渲染管线出错时只在控制台写原因，管线数据上记一个 `error`，加载诊断里只剩这一句。
+
+| 情况 | 方法 | 结果 |
+| --- | --- | --- |
+| 手机上没有的 WebGPU 功能 | 预加载脚本把适配器上的功能藏掉，只剩 depth32float-stencil8、indirect-first-instance、rg11b10ufloat-renderable（另一轮只藏 float32 过滤/混合、BC 压缩、双源混合等） | 训练场都进得去，0 条管线失败 |
+| 兼容模式 | three.js 按 `core-features-and-limits` 判断，Chrome 132 还没有这个功能名，手机上会被当成兼容模式；藏掉以后 `compatibilityMode = true` | 照样编好 |
+| 手机第一次进图的路径 | 一开始就是低画质、844×390 触屏（不建主菜单的训练场），再进训练场 | 84 条管线全部编好，4.4 秒 |
+| 结论 | — | 本机复现不了：多半是这台手机的显卡驱动或旧版 Chrome 编某一条管线时出错（内部错误），只有真机的报错原文能确定 |
+| 写出原因 | `src/render/gpuErrors.ts` 用 three.js 的 `setConsoleFunction` 接管输出，照常转给浏览器控制台，记下“pipeline creation failed”和着色器自己的报错（第几行），加载失败时写成“着色器编译失败：原因”（加载诊断限 300 字） | 单元测试；浏览器里注入一条管线内部错误，诊断第三行是 `着色器编译失败：Async render pipeline creation failed (renderPipeline_f_vc_64): Internal error: …` |
+| 换 WebGL2 | WebGPU 上编不好着色器时主菜单多一个“改用 WebGL2 重试”，带 `?backend=webgl` 重新打开（只这一次，下次正常打开还是先试 WebGPU）；警告里多一句说明 | 844×390 横屏放得下；点了以后 WebGL2 低画质进训练场 10.7 秒，0 报错；其他原因的失败、本来就在 WebGL2 上都不出现这个按钮 |
+| 全量 | `npm test`、`npm run regress`、`npm run regress:recovery`、`node tools/loading-smoke.mjs all` | 778 / 778（新增 7 条）、46 / 46、12 / 12、13 / 13 |
+
+顺手看到的：设置里把画质换成“低”时，控制台连着报二十来条 `Destroyed texture [Texture "SunHeight"] used in a submit`（山影高度图换尺寸时旧贴图先销毁了，还有命令在用），和这次的失败无关，另行处理。
+
+没有验证的：真的 Mali 手机和 Chrome 132；旧版 Chrome 能不能编 three.js r187 生成的着色器（要下载旧版 Chrome 才能试）。
+
 ## 0zt. 本轮更新：玩家说“进不去”——WebGL2 停在 99%、刷新也没用（2026-11-26）
 
 玩家反馈“老有人说进不去”。GitHub 上的一条写着：有一些地图会卡在加载进度条的最后加载不出来，刷新也没用（那位是 WebGPU、RTX 40 系、中画质）。这一轮在**线上网站**用无头 Chrome 158、每次新的浏览器配置（没有缓存），从主菜单点进每张地图，记下每一步的时间、下载量和报错（加载探针钩住 `ui.loading`）。

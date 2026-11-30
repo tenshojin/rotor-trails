@@ -10,6 +10,7 @@ const table: Table = {
   '{0} · {1} 秒': ['{0} · {1}s', '{0} · {1} 秒'],
   '正在取消加载': ['Cancelling loading', '読み込みを中止中'],
   '上次加载停在「{0}」。已保存的进度不受影响。': ['Loading stopped at “{0}”. Your saved progress is unchanged.', '「{0}」で読み込みが止まりました。保存済みの進行状況はそのままです。'],
+  '显卡驱动没能编好这张图的着色器：可以点“改用 WebGL2 重试”，第一次进图会慢一些。': ['The graphics driver could not compile the shaders for this map. Try “Retry with WebGL2”; the first load will be slower.', 'グラフィックドライバーがこのマップのシェーダーをコンパイルできませんでした。「WebGL2 で再試行」をお試しください。初回の読み込みは遅くなります。'],
   '重试下载 {0}（第 {1} 次）：{2} / {3} MB': ['Retrying {0} (attempt {1}): {2} / {3} MB', '{0} のダウンロードを再試行（{1} 回目）：{2} / {3} MB'],
   '为保持流畅，渲染分辨率自动调到 {0}%': ['Render resolution adjusted to {0}% for smoother play.', '動作を滑らかにするため、描画解像度を {0}% に調整しました。'],
   '浏览器当前使用集成显卡（{0}），画面可能卡顿。电脑有独立显卡时：Windows 设置 → 系统 → 屏幕 → 显示卡，把浏览器设为“高性能”，重启浏览器即可。': ['The browser is running on integrated graphics ({0}), so the game may stutter. If your computer has a dedicated graphics card: open Windows Settings → System → Display → Graphics, set the browser to “High performance”, then restart the browser.', 'ブラウザが内蔵グラフィックス（{0}）で動いているため、動きがカクつくことがあります。専用グラフィックカードがある場合は、Windows の設定 → システム → ディスプレイ → グラフィックス でブラウザを「高パフォーマンス」に設定し、ブラウザを再起動してください。'],
